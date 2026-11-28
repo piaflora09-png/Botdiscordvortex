@@ -315,7 +315,58 @@ function formatStockText(liveProduct) {
 }
 
 // ============================================================================
-// TICKET CLOSE RECEIPT + ORDER NOTIFICATION CHANNEL IMAGE EXTRACTOR
+// STOCK DEDUCTION ON COMPLETED ORDERS
+// ============================================================================
+async function applyCompletedOrderStockDeduction(order) {
+  if (!order || String(order.status || '').toUpperCase() !== 'COMPLETED') return false;
+  if (order.stockDeducted) return false;
+
+  const items = Array.isArray(order.items) ? order.items : [];
+  if (items.length === 0) {
+    order.stockDeducted = true;
+    saveLocalState();
+    return false;
+  }
+
+  const adjustments = [];
+
+  for (const item of items) {
+    const qty = Math.max(1, Math.min(99, Math.floor(Number(item.quantity || 1))));
+    const matched = findBestCatalogProduct(item.productName, item.productId);
+    if (matched) {
+      const prevStock = Number(matched.stock ?? 0);
+      const nextStock = Math.max(0, prevStock - qty);
+      matched.stock = nextStock;
+      if (state.notify?.productStockMap && matched.id !== undefined) {
+        state.notify.productStockMap[String(matched.id)] = nextStock;
+      }
+      adjustments.push({
+        productId: matched.id,
+        productName: matched.name,
+        soldQuantity: qty,
+        previousStock: prevStock,
+        newStock: nextStock,
+      });
+    }
+  }
+
+  order.stockDeducted = true;
+  order.stockDeductedAt = new Date().toISOString();
+  state.orders[order.orderNumber] = order;
+  saveLocalState();
+
+  if (adjustments.length > 0) {
+    await bridgeRequest('/api/bot-bridge/stock-adjust', 'POST', {
+      orderNumber: order.orderNumber,
+      adjustments,
+    }).catch(() => {});
+  }
+
+  return adjustments.length > 0;
+}
+
+// ============================================================================
+// TICKET CLOSE RECEIPT + IMAGE EXTRACTOR + BUYER DM RECEIPT
 // ============================================================================
 async function extractImageFromChannelMessages(channel) {
   if (!channel || !channel.messages) return undefined;
@@ -357,44 +408,67 @@ async function extractImageFromChannelMessages(channel) {
   return undefined;
 }
 
-function buildTicketCloseReceiptContainer({ channel, order, closedByUser, pictureUrl }) {
+function buildTicketCloseReceiptContainer({
+  channel,
+  order,
+  closedByUser,
+  pictureUrl,
+  buyerNote,
+  forBuyerDm = false,
+}) {
   const container = new ContainerBuilder().setAccentColor(0x10b981);
   const ticketRef = order?.orderNumber || channel?.name || 'Ticket';
-  const buyerLabel = order?.discordId
+  const receiptCode = `RCPT-${String(Date.now()).slice(-6)}`;
+  const hasBuyerId = /^\d{15,22}$/.test(String(order?.discordId || ''));
+  const buyerLabel = hasBuyerId
     ? `<@${order.discordId}> (${order.discordUsername || 'Buyer'})`
     : order?.discordUsername || 'Support Ticket';
   const closedByLabel = closedByUser ? `<@${closedByUser.id}> (${closedByUser.username})` : 'Staff';
   const closedAtText = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  const orderStatusText = order?.status || 'CLOSED';
+  const paymentStatusText =
+    order?.paymentStatus ||
+    (['COMPLETED', 'PAID', 'PROCESSING'].includes(orderStatusText) ? 'PAID' : 'UNPAID');
 
   const lines = [
-    `# VortexShop · Ticket Receipt \`${ticketRef}\``,
-    `**Channel:** \`#${channel?.name || 'closed-ticket'}\`  ·  **Closed By:** ${closedByLabel}`,
-    `**Customer:** ${buyerLabel}  ·  **Closed At:** \`${closedAtText}\``,
+    `# VortexShop · Official Receipt \`${receiptCode}\``,
+    `**Order / Ticket:** \`${ticketRef}\`  ·  **Channel:** \`#${channel?.name || 'closed-ticket'}\``,
+    `**Buyer:** ${buyerLabel}${hasBuyerId ? `  ·  **Buyer ID:** \`${order.discordId}\`` : ''}`,
+    `**Payment:** \`${paymentStatusText}\`  ·  **Order Status:** \`${orderStatusText}\``,
+    `**Closed By:** ${closedByLabel}  ·  **Closed At:** \`${closedAtText}\``,
   ];
+
+  if (buyerNote) {
+    lines.push(`**Note / Delivery:** ${String(buyerNote).slice(0, 250)}`);
+  }
 
   if (order && Array.isArray(order.items) && order.items.length > 0) {
     const itemsSummary = order.items
-      .map(
-        (i) =>
-          `• **${i.productName}** (${i.categoryName || 'General'}) × \`${i.quantity}\` — ${
-            i.unitPriceCents > 0 ? formatCents(i.unitPriceCents * i.quantity) : 'Pending Quote'
-          }`
-      )
+      .map((i) => {
+        const liveProd = findBestCatalogProduct(i.productName, i.productId);
+        const stockLeftText = liveProd ? ` · \`${Number(liveProd.stock ?? 0)} left\`` : '';
+        const linePrice =
+          i.unitPriceCents > 0 ? formatCents(i.unitPriceCents * i.quantity) : 'Pending Quote';
+        return `• **${i.productName}** (${i.categoryName || 'General'}) × \`${i.quantity}\` — ${linePrice}${stockLeftText}`;
+      })
       .join('\n');
+
     lines.push(
-      `**Status:** \`${order.status || 'CLOSED'}\`  ·  **Total:** ${
+      `**Total Amount:** ${
         order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Pending Quote'
       }`
     );
-    lines.push(`**Items:**\n${itemsSummary}`);
+    lines.push(`**Items Sold:**\n${itemsSummary}`);
   } else {
-    lines.push('**Status:** `CLOSED`  ·  **Type:** Support / General Ticket');
+    lines.push('**Type:** Support / General Ticket');
   }
 
   lines.push(
-    pictureUrl
-      ? '-# Attached image sourced from order notification / ticket channel'
-      : '-# No image found in order notification or ticket channel'
+    forBuyerDm
+      ? '-# Thank you for purchasing at VortexShop. Keep this receipt for your records.'
+      : pictureUrl
+        ? '-# Receipt image sourced from order notification / ticket channel'
+        : '-# No receipt image found in order notification or ticket channel'
   );
 
   container.addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')));
@@ -415,6 +489,38 @@ function buildTicketCloseReceiptContainer({ channel, order, closedByUser, pictur
   return container;
 }
 
+async function sendBuyerReceiptDm({ order, channel, closedByUser, pictureUrl, buyerNote }) {
+  const buyerId = String(order?.discordId || '').trim();
+  if (!/^\d{15,22}$/.test(buyerId)) return false;
+
+  try {
+    const buyerUser = await client.users.fetch(buyerId);
+    if (!buyerUser) return false;
+
+    const dmContainer = buildTicketCloseReceiptContainer({
+      channel,
+      order,
+      closedByUser,
+      pictureUrl,
+      buyerNote,
+      forBuyerDm: true,
+    });
+
+    await buyerUser.send({
+      components: [dmContainer],
+      flags: MessageFlags.IsComponentsV2,
+    });
+    return true;
+  } catch (err) {
+    if (err?.code === 50007) {
+      console.log(`[VortexBot] Buyer ${buyerId} has DMs disabled; skipped DM receipt.`);
+    } else {
+      console.warn(`[VortexBot] Failed to send DM receipt to buyer ${buyerId}:`, err.message);
+    }
+    return false;
+  }
+}
+
 async function sendTicketCloseReceipt({ channel, closedByUser, fallbackGuild = null }) {
   if (!channel) return;
   const guild = await getTargetGuild(fallbackGuild || channel.guild);
@@ -425,15 +531,10 @@ async function sendTicketCloseReceipt({ channel, closedByUser, fallbackGuild = n
     SUPPORT_CHANNEL_ID ||
     '';
 
-  if (!targetChannelId) return;
-
-  const receiptChannel =
-    (guild && (await guild.channels.fetch(targetChannelId).catch(() => null))) ||
-    (await client.channels.fetch(targetChannelId).catch(() => null));
-
-  if (!receiptChannel || !receiptChannel.isTextBased()) return;
-
   const order = Object.values(state.orders).find((o) => o.discordChannelId === channel.id) || null;
+  if (order && String(order.status || '').toUpperCase() === 'COMPLETED') {
+    await applyCompletedOrderStockDeduction(order);
+  }
 
   const notifChannel =
     ORDER_NOTIFICATION_CHANNEL_ID &&
@@ -444,22 +545,41 @@ async function sendTicketCloseReceipt({ channel, closedByUser, fallbackGuild = n
   const ticketChannelPicture = await extractImageFromChannelMessages(channel);
   const fallbackOrderPicture = resolvePublicImageUrl(order?.items?.[0]?.imageUrl || '');
   const pictureUrl = notifChannelPicture || ticketChannelPicture || fallbackOrderPicture;
+  const buyerNote = order?.buyerNote || '';
 
-  const receiptContainer = buildTicketCloseReceiptContainer({
-    channel,
+  if (targetChannelId) {
+    const receiptChannel =
+      (guild && (await guild.channels.fetch(targetChannelId).catch(() => null))) ||
+      (await client.channels.fetch(targetChannelId).catch(() => null));
+
+    if (receiptChannel && receiptChannel.isTextBased()) {
+      const receiptContainer = buildTicketCloseReceiptContainer({
+        channel,
+        order,
+        closedByUser,
+        pictureUrl,
+        buyerNote,
+        forBuyerDm: false,
+      });
+
+      await receiptChannel
+        .send({
+          components: [receiptContainer],
+          flags: MessageFlags.IsComponentsV2,
+        })
+        .catch((err) => {
+          console.warn('[VortexBot] Failed to send ticket close receipt:', err.message);
+        });
+    }
+  }
+
+  await sendBuyerReceiptDm({
     order,
+    channel,
     closedByUser,
     pictureUrl,
+    buyerNote,
   });
-
-  await receiptChannel
-    .send({
-      components: [receiptContainer],
-      flags: MessageFlags.IsComponentsV2,
-    })
-    .catch((err) => {
-      console.warn('[VortexBot] Failed to send ticket close receipt:', err.message);
-    });
 }
 
 // ============================================================================
@@ -1221,7 +1341,7 @@ function getSlashCommandsJson() {
       .setDescription('Display all available VortexShop Bot commands'),
     new SlashCommandBuilder()
       .setName('close')
-      .setDescription('Close the current VortexShop ticket channel and send receipt with image'),
+      .setDescription('Close ticket, send receipt with image, and DM buyer'),
     new SlashCommandBuilder()
       .setName('addstaff')
       .setDescription('Add an authorized staff member to this ticket (Staff only)')
@@ -1324,7 +1444,7 @@ async function createGuildTicketChannel(guild, options) {
   }
 }
 
-function createOrderFromDiscordItem({ discordId, discordUsername, matchedProduct, quantity }) {
+function createOrderFromDiscordItem({ discordId, discordUsername, matchedProduct, quantity, buyerNote = '' }) {
   const now = new Date().toISOString();
   const orderNumber = `#VS-${Math.floor(1000 + Math.random() * 9000)}`;
   const orderId = `ord_dc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -1339,6 +1459,8 @@ function createOrderFromDiscordItem({ discordId, discordUsername, matchedProduct
     customerName: discordUsername,
     discordId,
     discordUsername,
+    buyerNote: buyerNote || '',
+    stockDeducted: false,
     idempotencyKey: `dc_${orderId}`,
     items: [
       {
@@ -1381,6 +1503,7 @@ async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = tr
 
   const enrichedOrder = {
     ...order,
+    buyerNote: buyerNote || order.buyerNote || '',
     items: enrichedItems,
     subtotalCents: order.subtotalCents > 0 ? order.subtotalCents : recomputedTotal,
     totalCents: recomputedTotal,
@@ -1408,7 +1531,7 @@ async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = tr
     const v2Ticket = buildV2PurchaseTicketContainer({
       order: enrichedOrder,
       items: enrichedItems,
-      buyerNote,
+      buyerNote: enrichedOrder.buyerNote,
     });
 
     await channel.send({
@@ -1569,7 +1692,17 @@ async function syncWithWebsite() {
     const ordersArray = Array.isArray(data.orders) ? data.orders : Object.values(state.orders);
     if (Array.isArray(data.orders)) {
       for (const ord of data.orders) {
-        state.orders[ord.orderNumber] = ord;
+        const existing = state.orders[ord.orderNumber];
+        const mergedOrder = {
+          ...existing,
+          ...ord,
+          stockDeducted: Boolean(existing?.stockDeducted || ord.stockDeducted),
+          buyerNote: ord.buyerNote || existing?.buyerNote || '',
+        };
+        state.orders[ord.orderNumber] = mergedOrder;
+        if (String(mergedOrder.status || '').toUpperCase() === 'COMPLETED') {
+          await applyCompletedOrderStockDeduction(mergedOrder);
+        }
       }
     }
 
@@ -1644,7 +1777,7 @@ function bindClientListeners(activeClient) {
                 `• \`${COMMAND_PREFIX}track <item>\` — Track an item in stock (declines if no available stock)`,
                 `• \`${COMMAND_PREFIX}stock [query]\` — Browse live inventory with instant Buy buttons`,
                 `• \`${COMMAND_PREFIX}order <order_id>\` — Inspect order status & items`,
-                `• \`${COMMAND_PREFIX}close\` — Close ticket & send receipt with image`,
+                `• \`${COMMAND_PREFIX}close\` — Close ticket, send receipt with image, and DM buyer`,
                 `• \`${COMMAND_PREFIX}setup\` *(Staff)* — Deploy the Components V2 ticket & storefront panel`,
                 `• \`${COMMAND_PREFIX}setup-notify\` *(Staff)* — Open Auto-Notify Dashboard (Stock Added & Stuff Sold)`,
                 `• \`${COMMAND_PREFIX}addstaff @user\` / \`${COMMAND_PREFIX}remove @user\` *(Staff)* — Manage ticket members`,
@@ -1770,7 +1903,7 @@ function bindClientListeners(activeClient) {
               [
                 `## VortexShop Order \`${order.orderNumber}\``,
                 `**Customer:** <@${order.discordId}> (${order.discordUsername})`,
-                `**Status:** \`${order.status}\` · **Total:** ${
+                `**Status:** \`${order.status}\` · **Payment:** \`${order.paymentStatus}\` · **Total:** ${
                   order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Pending Quote'
                 }`,
                 '',
@@ -1797,6 +1930,9 @@ function bindClientListeners(activeClient) {
         const order = Object.values(state.orders).find((o) => o.discordChannelId === ch.id);
         if (order) {
           order.ticketStatus = 'CLOSED';
+          if (String(order.status || '').toUpperCase() === 'COMPLETED') {
+            await applyCompletedOrderStockDeduction(order);
+          }
           saveLocalState();
           bridgeRequest('/api/bot-bridge/order-status', 'POST', {
             orderNumber: order.orderNumber,
@@ -1810,7 +1946,7 @@ function bindClientListeners(activeClient) {
           closedByUser: message.author,
           fallbackGuild: message.guild,
         });
-        await message.reply('Receipt sent with image. Closing ticket in 3 seconds...');
+        await message.reply('Receipt sent with image and DM dispatched to buyer. Closing ticket in 3 seconds...');
         setTimeout(() => ch.delete('Ticket closed via $close').catch(() => {}), 3000);
         return;
       }
@@ -1974,6 +2110,7 @@ function bindClientListeners(activeClient) {
             discordUsername: interaction.user.username,
             matchedProduct: check.matched,
             quantity: check.quantity,
+            buyerNote: noteArg || '',
           });
           const result = await createPurchaseTicket(order, noteArg || undefined, true, interaction.guild);
           if (!result.channelId) {
@@ -1997,7 +2134,7 @@ function bindClientListeners(activeClient) {
                   '• `/track <item>` — Track an item in stock (declines if no available stock)',
                   '• `/stock [query]` — Browse live inventory with instant Buy buttons',
                   '• `/order <order_id>` — Inspect order status & items',
-                  '• `/close` — Close ticket & send receipt with image',
+                  '• `/close` — Close ticket, send receipt with image, and DM buyer',
                   '• `/setup` *(Staff)* — Deploy the Components V2 ticket & storefront panel',
                   '• `/addstaff` / `/remove` *(Staff)* — Manage ticket participants',
                   '• `/status` *(Staff)* — View bot gateway & catalog sync telemetry',
@@ -2090,7 +2227,7 @@ function bindClientListeners(activeClient) {
                 [
                   `## VortexShop Order \`${order.orderNumber}\``,
                   `**Customer:** <@${order.discordId}> (${order.discordUsername})`,
-                  `**Status:** \`${order.status}\` · **Total:** ${
+                  `**Status:** \`${order.status}\` · **Payment:** \`${order.paymentStatus}\` · **Total:** ${
                     order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Pending Quote'
                   }`,
                   '',
@@ -2121,6 +2258,9 @@ function bindClientListeners(activeClient) {
           const order = Object.values(state.orders).find((o) => o.discordChannelId === ch.id);
           if (order) {
             order.ticketStatus = 'CLOSED';
+            if (String(order.status || '').toUpperCase() === 'COMPLETED') {
+              await applyCompletedOrderStockDeduction(order);
+            }
             saveLocalState();
             bridgeRequest('/api/bot-bridge/order-status', 'POST', {
               orderNumber: order.orderNumber,
@@ -2134,7 +2274,7 @@ function bindClientListeners(activeClient) {
             closedByUser: interaction.user,
             fallbackGuild: interaction.guild,
           });
-          await interaction.editReply('Receipt sent with image. Closing ticket in 3 seconds...');
+          await interaction.editReply('Receipt sent with image and DM dispatched to buyer. Closing ticket in 3 seconds...');
           setTimeout(() => ch.delete('Ticket closed via /close').catch(() => {}), 3000);
           return;
         }
@@ -2313,6 +2453,7 @@ function bindClientListeners(activeClient) {
             discordUsername: interaction.user.username,
             matchedProduct: check.matched,
             quantity: check.quantity,
+            buyerNote: notes || '',
           });
           const result = await createPurchaseTicket(order, notes || undefined, true, interaction.guild);
           if (result.channelId) {
@@ -2511,6 +2652,9 @@ function bindClientListeners(activeClient) {
           if (id.startsWith('vs_ticket:CLOSE')) {
             if (state.orders[orderNumber]) {
               state.orders[orderNumber].ticketStatus = 'CLOSED';
+              if (String(state.orders[orderNumber].status || '').toUpperCase() === 'COMPLETED') {
+                await applyCompletedOrderStockDeduction(state.orders[orderNumber]);
+              }
               saveLocalState();
             }
             bridgeRequest('/api/bot-bridge/order-status', 'POST', {
@@ -2527,7 +2671,7 @@ function bindClientListeners(activeClient) {
                 fallbackGuild: interaction.guild,
               });
             }
-            await interaction.editReply('Receipt sent with image. Closing ticket in 3 seconds...');
+            await interaction.editReply('Receipt sent with image and DM dispatched to buyer. Closing ticket in 3 seconds...');
             if (ch) {
               await ch.send('Ticket closed by staff. Archiving channel in 3 seconds...').catch(() => {});
               setTimeout(() => ch.delete('Ticket closed by staff').catch(() => {}), 3000);
@@ -2549,9 +2693,14 @@ function bindClientListeners(activeClient) {
             saveLocalState();
           }
 
+          if (newStatus === 'COMPLETED' && localOrder) {
+            await applyCompletedOrderStockDeduction(localOrder);
+          }
+
           const synced = await bridgeRequest('/api/bot-bridge/order-status', 'POST', {
             orderNumber,
             status: newStatus,
+            paymentStatus: localOrder?.paymentStatus,
             actor: `Discord:${interaction.user.username}`,
             note: `Updated via Discord ticket button by ${interaction.user.username}`,
           });
@@ -2562,6 +2711,7 @@ function bindClientListeners(activeClient) {
               const refreshedContainer = buildV2PurchaseTicketContainer({
                 order: updatedOrder,
                 items: updatedOrder.items || [],
+                buyerNote: updatedOrder.buyerNote,
               });
               await interaction.message.edit({
                 components: [refreshedContainer],
@@ -2574,8 +2724,8 @@ function bindClientListeners(activeClient) {
 
           await interaction.editReply(
             `Order **${orderNumber}** updated to **${newStatus}**${
-              synced ? ' and synced to VortexShop.' : '.'
-            }`
+              newStatus === 'COMPLETED' ? ' (stock deducted automatically)' : ''
+            }${synced ? ' and synced to VortexShop.' : '.'}`
           );
         }
       }

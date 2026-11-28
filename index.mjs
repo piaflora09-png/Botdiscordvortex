@@ -6,6 +6,7 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ChannelSelectMenuBuilder,
   ChannelType,
   Client,
   ContainerBuilder,
@@ -51,7 +52,7 @@ if (!BOT_TOKEN) {
 }
 
 // ============================================================================
-// LOCAL STATE + WEBSITE BRIDGE SYNC
+// LOCAL STATE + AUTO-NOTIFY STATE + WEBSITE BRIDGE SYNC
 // ============================================================================
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const LOCAL_STATE_PATH = path.join(DATA_DIR, 'bot-state.json');
@@ -61,6 +62,13 @@ const state = {
   products: [],
   orders: {},
   dispatchedOrderNumbers: new Set(),
+  notify: {
+    enabled: false,
+    channelId: ORDER_NOTIFICATION_CHANNEL_ID || SUPPORT_CHANNEL_ID || '',
+    hasBaseline: false,
+    productStockMap: {},
+    soldOrderMap: {},
+  },
 };
 
 function loadLocalState() {
@@ -73,6 +81,21 @@ function loadLocalState() {
     if (raw.orders && typeof raw.orders === 'object') state.orders = raw.orders;
     if (Array.isArray(raw.dispatched)) {
       raw.dispatched.forEach((n) => state.dispatchedOrderNumbers.add(n));
+    }
+    if (raw.notify && typeof raw.notify === 'object') {
+      state.notify = {
+        enabled: Boolean(raw.notify.enabled),
+        channelId: String(raw.notify.channelId || ORDER_NOTIFICATION_CHANNEL_ID || SUPPORT_CHANNEL_ID || ''),
+        hasBaseline: Boolean(raw.notify.hasBaseline),
+        productStockMap:
+          raw.notify.productStockMap && typeof raw.notify.productStockMap === 'object'
+            ? raw.notify.productStockMap
+            : {},
+        soldOrderMap:
+          raw.notify.soldOrderMap && typeof raw.notify.soldOrderMap === 'object'
+            ? raw.notify.soldOrderMap
+            : {},
+      };
     }
   } catch (err) {
     console.warn('[VortexBot] Could not read local state:', err.message);
@@ -90,6 +113,7 @@ function saveLocalState() {
           products: state.products,
           orders: state.orders,
           dispatched: Array.from(state.dispatchedOrderNumbers),
+          notify: state.notify,
         },
         null,
         2
@@ -153,11 +177,6 @@ async function bridgeRequest(endpoint, method = 'GET', body) {
 // ============================================================================
 // INPUT PARSING & STRICT STOCK VALIDATION
 // ============================================================================
-/**
- * Parses inputs like "celestial 1" or "celestial x2" into { itemQuery, quantity }.
- * If the trailing number is a valid quantity (1-99) and a non-empty item name remains,
- * it extracts the quantity; otherwise defaults quantity to the provided fallback.
- */
 function parseItemAndQuantity(rawInput, defaultQty = 1) {
   const trimmed = String(rawInput || '').trim();
   const safeDefault = Math.max(1, Math.min(99, Math.floor(defaultQty || 1)));
@@ -169,7 +188,12 @@ function parseItemAndQuantity(rawInput, defaultQty = 1) {
   if (trailingMatch) {
     const possibleName = trailingMatch[1].trim();
     const possibleQty = parseInt(trailingMatch[2], 10);
-    if (possibleName.length > 0 && Number.isFinite(possibleQty) && possibleQty >= 1 && possibleQty <= 99) {
+    if (
+      possibleName.length > 0 &&
+      Number.isFinite(possibleQty) &&
+      possibleQty >= 1 &&
+      possibleQty <= 99
+    ) {
       return { itemQuery: possibleName, quantity: possibleQty };
     }
   }
@@ -227,10 +251,6 @@ function findBestCatalogProduct(query = '', productId = '') {
   return findCatalogMatches(query)[0];
 }
 
-/**
- * Enforces that an item exists in the synced website catalog and has enough stock.
- * Declines with "No available stock" if not found on the website or out of stock.
- */
 function checkStockAvailability({ query = '', productId = '', requestedQty = 1 }) {
   const cleanQuery = String(query || '').trim();
   const qty = Math.max(1, Math.min(99, Math.floor(requestedQty || 1)));
@@ -241,7 +261,9 @@ function checkStockAvailability({ query = '', productId = '', requestedQty = 1 }
       ok: false,
       matched: null,
       quantity: qty,
-      reason: `Ticket declined — **no available stock** for **${cleanQuery || 'this item'}**. This item is not on the website.`,
+      reason: `Ticket declined — **no available stock** for **${
+        cleanQuery || 'this item'
+      }**. This item is not on the website.`,
     };
   }
 
@@ -251,7 +273,9 @@ function checkStockAvailability({ query = '', productId = '', requestedQty = 1 }
       ok: false,
       matched,
       quantity: qty,
-      reason: `Ticket declined — **no available stock** for **${matched.name}**. It is currently out of stock on the website.`,
+      reason: `Ticket declined — **no available stock** for **${
+        matched.name
+      }**. It is currently out of stock on the website.`,
     };
   }
 
@@ -260,7 +284,9 @@ function checkStockAvailability({ query = '', productId = '', requestedQty = 1 }
       ok: false,
       matched,
       quantity: qty,
-      reason: `Ticket declined — **no available stock** for **${matched.name} × ${qty}**. Only \`${availableStock}\` left in stock on the website.`,
+      reason: `Ticket declined — **no available stock** for **${
+        matched.name
+      } × ${qty}**. Only \`${availableStock}\` left in stock on the website.`,
     };
   }
 
@@ -283,6 +309,260 @@ function formatPriceText(unitPrice, liveProduct) {
 function formatStockText(liveProduct) {
   if (!liveProduct || Number(liveProduct.stock ?? 0) <= 0) return 'No available stock';
   return `In Stock (${liveProduct.stock} left)`;
+}
+
+// ============================================================================
+// AUTO-NOTIFY STOCK ADDED & STUFF SOLD ENGINE
+// ============================================================================
+function buildStockAddedNotifyContainer(product, addedQty, newStock) {
+  const title = (product.name || 'Item').slice(0, 100);
+  const category = product.categoryName || 'General';
+  const publicImg = resolvePublicImageUrl(product.primaryImageUrl || '');
+  const container = new ContainerBuilder().setAccentColor(0x10b981);
+
+  const lines = [
+    '## Auto-Notify · Stock Added',
+    `**Item:** **${title}** (${category})`,
+    `**Added:** \`+${addedQty}\`  ·  **New Stock:** \`${newStock}\`  ·  **Price:** ${formatCents(
+      product.priceCents
+    )}`,
+    '-# Live synced from VortexShop Website',
+  ];
+
+  if (publicImg) {
+    container.addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')))
+        .setThumbnailAccessory(
+          new ThumbnailBuilder().setURL(publicImg).setDescription(title.slice(0, 120))
+        )
+    );
+  } else {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')));
+  }
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`vs_quickbuy:${product.id}`)
+      .setLabel('Buy Now')
+      .setStyle(ButtonStyle.Success)
+  );
+  if (product.slug && WEBSITE_URL) {
+    row.addComponents(
+      new ButtonBuilder()
+        .setLabel('View on Website')
+        .setStyle(ButtonStyle.Link)
+        .setURL(`${WEBSITE_URL}/product/${product.slug}`)
+    );
+  }
+  container.addActionRowComponents(row);
+  return container;
+}
+
+function buildStuffSoldNotifyContainer({
+  title,
+  category,
+  soldQty,
+  remainingStock,
+  totalCents,
+  orderNumber,
+  imageUrl,
+}) {
+  const publicImg = resolvePublicImageUrl(imageUrl || '');
+  const container = new ContainerBuilder().setAccentColor(0xf59e0b);
+
+  const lines = [
+    '## Auto-Notify · Stuff Sold',
+    `**Item / Sale:** **${title}**${category ? ` (${category})` : ''}`,
+    `**Sold:** \`${soldQty}\`  ·  **Remaining Stock:** \`${Math.max(0, remainingStock)}\`${
+      totalCents > 0 ? `  ·  **Total:** **${formatCents(totalCents)}**` : ''
+    }${orderNumber ? `  ·  **Order:** \`${orderNumber}\`` : ''}`,
+    '-# Live synced from VortexShop Website',
+  ];
+
+  if (publicImg) {
+    container.addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')))
+        .setThumbnailAccessory(
+          new ThumbnailBuilder().setURL(publicImg).setDescription(title.slice(0, 120))
+        )
+    );
+  } else {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')));
+  }
+
+  return container;
+}
+
+function buildNotifyDashboardContainer() {
+  const channelLabel = state.notify.channelId
+    ? `<#${state.notify.channelId}>`
+    : '`Not Selected`';
+  const statusLabel = state.notify.enabled ? '`RUNNING (ACTIVE)`' : '`STOPPED (PAUSED)`';
+
+  const container = new ContainerBuilder().setAccentColor(
+    state.notify.enabled ? 0x10b981 : 0x7c3aed
+  );
+
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(
+      [
+        '# VortexShop · Auto-Notify Dashboard',
+        'Automatically broadcasts whenever **Stock is Added** or **Stuff is Sold** on your website.',
+        `**Status:** ${statusLabel}  ·  **Notify Channel:** ${channelLabel}`,
+      ].join('\n')
+    )
+  );
+
+  container.addSeparatorComponents(
+    new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
+  );
+
+  const channelSelect = new ChannelSelectMenuBuilder()
+    .setCustomId('vs_notify:SELECT_CHANNEL')
+    .setPlaceholder('1. Select the channel where notifications will be sent...')
+    .setChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement);
+
+  container.addActionRowComponents(new ActionRowBuilder().addComponents(channelSelect));
+
+  container.addActionRowComponents(
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('vs_notify:START')
+        .setLabel('Start')
+        .setStyle(ButtonStyle.Success),
+      new ButtonBuilder()
+        .setCustomId('vs_notify:STOP')
+        .setLabel('Stop')
+        .setStyle(ButtonStyle.Danger)
+    )
+  );
+
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(
+      '-# Select a channel first, then click **Start** to enable live Stock Added & Stuff Sold alerts.'
+    )
+  );
+
+  return container;
+}
+
+async function sendAutoNotifyContainer(container, fallbackGuild = null) {
+  if (!state.notify.enabled || !state.notify.channelId) return;
+  const guild = await getTargetGuild(fallbackGuild);
+  const channel =
+    (guild && (await guild.channels.fetch(state.notify.channelId).catch(() => null))) ||
+    (await client.channels.fetch(state.notify.channelId).catch(() => null));
+
+  if (!channel || !channel.isTextBased()) return;
+  await channel
+    .send({
+      components: [container],
+      flags: MessageFlags.IsComponentsV2,
+    })
+    .catch((err) => {
+      console.warn('[VortexBot] Failed to send auto-notify message:', err.message);
+    });
+}
+
+async function processStockAndSalesAutoNotify(productsList, ordersList) {
+  const nextProductStockMap = {};
+  for (const p of productsList) {
+    if (!p || !p.id) continue;
+    nextProductStockMap[String(p.id)] = Number(p.stock ?? 0);
+  }
+
+  const nextSoldOrderMap = {};
+  const completedLike = new Set(['COMPLETED', 'PAID', 'CONFIRMED']);
+  for (const ord of ordersList) {
+    if (!ord || !ord.orderNumber) continue;
+    nextSoldOrderMap[ord.orderNumber] = String(ord.status || '').toUpperCase();
+  }
+
+  // First sync sets baseline without spamming old items/orders
+  if (!state.notify.hasBaseline) {
+    state.notify.productStockMap = nextProductStockMap;
+    state.notify.soldOrderMap = nextSoldOrderMap;
+    state.notify.hasBaseline = true;
+    saveLocalState();
+    return;
+  }
+
+  // Detect Stock Added & Stock Decreased (Stuff Sold via stock)
+  const stockDecreasedByProductId = new Map();
+  for (const p of productsList) {
+    if (!p || !p.id || p.status === 'unavailable') continue;
+    const pid = String(p.id);
+    const prevStock = state.notify.productStockMap[pid];
+    const currStock = Number(p.stock ?? 0);
+
+    if (prevStock === undefined) {
+      if (currStock > 0) {
+        await sendAutoNotifyContainer(buildStockAddedNotifyContainer(p, currStock, currStock));
+      }
+    } else if (currStock > prevStock) {
+      const added = currStock - prevStock;
+      await sendAutoNotifyContainer(buildStockAddedNotifyContainer(p, added, currStock));
+    } else if (currStock < prevStock) {
+      const soldQty = prevStock - currStock;
+      stockDecreasedByProductId.set(pid, soldQty);
+    }
+  }
+
+  // Detect newly completed/paid orders for Stuff Sold alerts
+  const notifiedOrderNumbers = new Set();
+  for (const ord of ordersList) {
+    if (!ord || !ord.orderNumber) continue;
+    const currStatus = String(ord.status || '').toUpperCase();
+    const prevStatus = String(state.notify.soldOrderMap[ord.orderNumber] || '').toUpperCase();
+
+    if (completedLike.has(currStatus) && !completedLike.has(prevStatus)) {
+      notifiedOrderNumbers.add(ord.orderNumber);
+      const items = Array.isArray(ord.items) ? ord.items : [];
+      const firstItem = items[0] || {};
+      const totalSoldQty = items.reduce((sum, i) => sum + Number(i.quantity || 1), 0) || 1;
+      const summaryTitle =
+        items.length > 1
+          ? `${firstItem.productName || 'Item'} (+${items.length - 1} more)`
+          : firstItem.productName || 'Order Item';
+      const liveProd = findBestCatalogProduct(firstItem.productName, firstItem.productId);
+      const remainingStock = liveProd ? Number(liveProd.stock ?? 0) : 0;
+
+      await sendAutoNotifyContainer(
+        buildStuffSoldNotifyContainer({
+          title: summaryTitle,
+          category: firstItem.categoryName || liveProd?.categoryName || 'General',
+          soldQty: totalSoldQty,
+          remainingStock,
+          totalCents: Number(ord.totalCents || 0),
+          orderNumber: ord.orderNumber,
+          imageUrl: firstItem.imageUrl || liveProd?.primaryImageUrl || '',
+        })
+      );
+    }
+  }
+
+  // Send Stuff Sold alerts from direct stock reductions when not already covered by a new order
+  for (const [pid, soldQty] of stockDecreasedByProductId.entries()) {
+    const p = productsList.find((item) => String(item.id) === pid);
+    if (!p) continue;
+    await sendAutoNotifyContainer(
+      buildStuffSoldNotifyContainer({
+        title: p.name,
+        category: p.categoryName || 'General',
+        soldQty,
+        remainingStock: Number(p.stock ?? 0),
+        totalCents: Number(p.priceCents || 0) * soldQty,
+        orderNumber: '',
+        imageUrl: p.primaryImageUrl || '',
+      })
+    );
+  }
+
+  state.notify.productStockMap = nextProductStockMap;
+  state.notify.soldOrderMap = nextSoldOrderMap;
+  saveLocalState();
 }
 
 // ============================================================================
@@ -1141,10 +1421,15 @@ async function syncWithWebsite() {
     if (Array.isArray(data.categories)) state.categories = data.categories;
     if (Array.isArray(data.products)) state.products = data.products;
 
+    const ordersArray = Array.isArray(data.orders) ? data.orders : Object.values(state.orders);
     if (Array.isArray(data.orders)) {
       for (const ord of data.orders) {
         state.orders[ord.orderNumber] = ord;
       }
+    }
+
+    if (client.isReady()) {
+      await processStockAndSalesAutoNotify(state.products, ordersArray);
     }
 
     if (Array.isArray(data.pendingOrders) && client.isReady()) {
@@ -1216,6 +1501,7 @@ function bindClientListeners(activeClient) {
                 `• \`${COMMAND_PREFIX}order <order_id>\` — Inspect order status & items`,
                 `• \`${COMMAND_PREFIX}close\` — Close the active ticket channel`,
                 `• \`${COMMAND_PREFIX}setup\` *(Staff)* — Deploy the Components V2 ticket & storefront panel`,
+                `• \`${COMMAND_PREFIX}setup-notify\` *(Staff)* — Open Auto-Notify Dashboard (Stock Added & Stuff Sold)`,
                 `• \`${COMMAND_PREFIX}addstaff @user\` / \`${COMMAND_PREFIX}remove @user\` *(Staff)* — Manage ticket members`,
                 `• \`${COMMAND_PREFIX}status\` *(Staff)* — View bot connection & catalog sync telemetry`,
               ].join('\n')
@@ -1379,10 +1665,16 @@ function bindClientListeners(activeClient) {
         return;
       }
 
-      if (!['setup', 'status', 'addstaff', 'remove'].includes(cmd)) return;
+      if (!['setup', 'setup-notify', 'status', 'addstaff', 'remove'].includes(cmd)) return;
 
       if (!isStaffMember(message.member)) {
         await message.reply('Restricted: Only authorized VortexShop staff can run this command.');
+        return;
+      }
+
+      if (cmd === 'setup-notify') {
+        const dashboard = buildNotifyDashboardContainer();
+        await message.reply({ components: [dashboard], flags: MessageFlags.IsComponentsV2 });
         return;
       }
 
@@ -1397,6 +1689,9 @@ function bindClientListeners(activeClient) {
                 '## VortexShop Self-Hosted Bot Telemetry',
                 `**Status:** \`ONLINE\` · **Prefix:** \`${COMMAND_PREFIX}\` · **Guild:** ${guild?.name || 'Unlinked'}`,
                 `**Active Tickets:** \`${activeTickets}\` · **Synced Items:** \`${state.products.length}\``,
+                `**Auto-Notify:** ${state.notify.enabled ? '`RUNNING`' : '`STOPPED`'} (${
+                  state.notify.channelId ? `<#${state.notify.channelId}>` : '`No Channel`'
+                })`,
                 `**Website Bridge:** ${WEBSITE_URL ? `\`${WEBSITE_URL}\`` : '`Local Offline Mode`'}`,
               ].join('\n')
             )
@@ -1705,6 +2000,9 @@ function bindClientListeners(activeClient) {
               '## VortexShop Self-Hosted Bot Telemetry',
               `**Status:** \`ONLINE\` · **Guild:** ${guild?.name || 'Unlinked'}`,
               `**Active Tickets:** \`${activeTickets}\` · **Synced Items:** \`${state.products.length}\``,
+              `**Auto-Notify:** ${state.notify.enabled ? '`RUNNING`' : '`STOPPED`'} (${
+                state.notify.channelId ? `<#${state.notify.channelId}>` : '`No Channel`'
+              })`,
               `**Website Bridge:** ${WEBSITE_URL ? `\`${WEBSITE_URL}\`` : '`Local Offline Mode`'}`,
             ].join('\n')
           );
@@ -1761,7 +2059,29 @@ function bindClientListeners(activeClient) {
         return;
       }
 
-      // 3. Dropdown Select Menu (Quick-Buy Item)
+      // 3. Channel Select Menu (Auto-Notify Channel Selector)
+      if (interaction.isChannelSelectMenu()) {
+        if (interaction.customId === 'vs_notify:SELECT_CHANNEL') {
+          if (!isStaffInteraction(interaction)) {
+            await interaction.reply({
+              content: 'Only authorized VortexShop staff can configure Auto-Notify.',
+              flags: MessageFlags.Ephemeral,
+            });
+            return;
+          }
+          const pickedChannelId = interaction.values[0];
+          state.notify.channelId = pickedChannelId;
+          saveLocalState();
+
+          await interaction.update({
+            components: [buildNotifyDashboardContainer()],
+            flags: MessageFlags.IsComponentsV2,
+          });
+        }
+        return;
+      }
+
+      // 4. Dropdown Select Menu (Quick-Buy Item)
       if (interaction.isStringSelectMenu()) {
         if (interaction.customId !== 'vs_select:QUICK_BUY') return;
         const selectedId = interaction.values[0];
@@ -1800,7 +2120,7 @@ function bindClientListeners(activeClient) {
         return;
       }
 
-      // 4. Modal Submissions
+      // 5. Modal Submissions
       if (interaction.isModalSubmit()) {
         if (interaction.customId === 'vs_modal:OPEN_ITEM_TICKET') {
           const rawItemName = interaction.fields.getTextInputValue('item_name').trim();
@@ -1891,9 +2211,62 @@ function bindClientListeners(activeClient) {
         return;
       }
 
-      // 5. Button Clicks
+      // 6. Button Clicks
       if (interaction.isButton()) {
         const id = interaction.customId;
+
+        if (id === 'vs_notify:START') {
+          if (!isStaffInteraction(interaction)) {
+            await interaction.reply({
+              content: 'Only authorized VortexShop staff can start Auto-Notify.',
+              flags: MessageFlags.Ephemeral,
+            });
+            return;
+          }
+          if (!state.notify.channelId) {
+            await interaction.reply({
+              content: 'Please select a notification channel from the dropdown first.',
+              flags: MessageFlags.Ephemeral,
+            });
+            return;
+          }
+
+          state.notify.enabled = true;
+          saveLocalState();
+
+          await interaction.update({
+            components: [buildNotifyDashboardContainer()],
+            flags: MessageFlags.IsComponentsV2,
+          });
+
+          const startNotice = new ContainerBuilder()
+            .setAccentColor(0x10b981)
+            .addTextDisplayComponents(
+              new TextDisplayBuilder().setContent(
+                `### Auto-Notify Started\nLive alerts for **Stock Added** and **Stuff Sold** are now active in <#${state.notify.channelId}>.`
+              )
+            );
+          await sendAutoNotifyContainer(startNotice, interaction.guild);
+          return;
+        }
+
+        if (id === 'vs_notify:STOP') {
+          if (!isStaffInteraction(interaction)) {
+            await interaction.reply({
+              content: 'Only authorized VortexShop staff can stop Auto-Notify.',
+              flags: MessageFlags.Ephemeral,
+            });
+            return;
+          }
+          state.notify.enabled = false;
+          saveLocalState();
+
+          await interaction.update({
+            components: [buildNotifyDashboardContainer()],
+            flags: MessageFlags.IsComponentsV2,
+          });
+          return;
+        }
 
         if (id === 'vs_support:OPEN_ITEM') {
           await interaction.showModal(buildOpenItemTicketModal());
@@ -2075,6 +2448,8 @@ if (HEALTH_PORT > 0) {
           botTag: client.user?.tag || null,
           guilds: client.guilds.cache.size,
           syncedItems: state.products.length,
+          autoNotifyEnabled: state.notify.enabled,
+          autoNotifyChannelId: state.notify.channelId || null,
           websiteBridgeConfigured: Boolean(WEBSITE_URL && VORTEX_BRIDGE_SECRET),
           uptimeSeconds: Math.floor(process.uptime()),
         })

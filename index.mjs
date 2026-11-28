@@ -62,6 +62,7 @@ const state = {
   products: [],
   orders: {},
   dispatchedOrderNumbers: new Set(),
+  dispatchedReceipts: new Set(),
 };
 
 function loadLocalState() {
@@ -74,6 +75,9 @@ function loadLocalState() {
     if (raw.orders && typeof raw.orders === 'object') state.orders = raw.orders;
     if (Array.isArray(raw.dispatched)) {
       raw.dispatched.forEach((n) => state.dispatchedOrderNumbers.add(n));
+    }
+    if (Array.isArray(raw.dispatchedReceipts)) {
+      raw.dispatchedReceipts.forEach((n) => state.dispatchedReceipts.add(n));
     }
   } catch (err) {
     console.warn('[VortexBot] Could not read local state:', err.message);
@@ -91,6 +95,7 @@ function saveLocalState() {
           products: state.products,
           orders: state.orders,
           dispatched: Array.from(state.dispatchedOrderNumbers),
+          dispatchedReceipts: Array.from(state.dispatchedReceipts),
         },
         null,
         2
@@ -562,7 +567,14 @@ function buildV2PurchaseTicketContainer({ order, items, buyerNote }) {
   return container;
 }
 
-function buildV2CompletionReceiptContainer({ order, appliedSales = [], actorName = 'Staff' }) {
+async function buildV2CompletionReceiptContainer({
+  order,
+  appliedSales = [],
+  actorName = 'Staff',
+  ticketChannelId,
+  forBuyerDm = false,
+  filePrefix = 'rcpt',
+}) {
   const completedAt = order.completedAt || new Date().toISOString();
   const durationLabel = formatDurationCompact(order.createdAt, completedAt);
   const verifyCode = computeReceiptVerificationCode(order.orderNumber, order.createdAt);
@@ -575,34 +587,47 @@ function buildV2CompletionReceiptContainer({ order, appliedSales = [], actorName
   const itemLines = (order.items || []).map((item) => {
     const matched = findBestCatalogProduct(item.productName, item.productId);
     const sale = appliedSales.find(
-      (s) => s.productId === item.productId || String(s.productName || '').toLowerCase() === String(item.productName || '').toLowerCase()
+      (s) =>
+        s.productId === item.productId ||
+        String(s.productName || '').toLowerCase() === String(item.productName || '').toLowerCase()
     );
     const soldBadge = sale
-      ? ` · **+${sale.quantity} sold** (Stock left: \`${matched?.stock ?? '?'}\`)`
+      ? ` · **+${sale.quantity} sold** (${matched ? (matched.stock <= 0 ? 'Sold Out' : `Stock left: \`${matched.stock}\``) : 'Synced'})`
       : matched
-        ? ` · Total Sold: \`${matched.salesCount}\` · Stock: \`${matched.stock}\``
+        ? ` · Total Sold: \`${matched.salesCount}\` · ${matched.stock <= 0 ? 'Sold Out' : `Stock: \`${matched.stock}\``}`
         : '';
     const linePrice =
       item.unitPriceCents > 0 ? formatCents(item.unitPriceCents * item.quantity) : 'Agreed Quote';
     return `• **${item.productName}** × \`${item.quantity}\` — **${linePrice}**${soldBadge}`;
   });
 
-  const thumb = resolvePublicImageUrl(order.items?.[0]?.imageUrl || '');
-  const headerBlock = [
-    `# VortexShop · Official Transaction Receipt`,
+  const media = await collectOrderMediaGallery(
+    order.items || [],
+    `${filePrefix}_${String(order.orderNumber || 'order').replace(/[^a-zA-Z0-9]/g, '')}`
+  );
+  const heroMedia = media.entries[0];
+
+  const headerLines = [
+    forBuyerDm
+      ? `# VortexShop · Your Official Purchase Receipt`
+      : `# VortexShop · Official Transaction Receipt`,
+    ...(forBuyerDm ? ['Thank you for shopping with **VortexShop**! Here is your verified copy of your completed order receipt.'] : []),
     `**Receipt ID:** \`${verifyCode}\`  ·  **Order:** \`${order.orderNumber}\`  ·  **Status:** \`COMPLETED\``,
     `**Buyer:** ${customerMention}  ·  **Staff:** \`${actorName}\``,
     `**Completed In:** \`${durationLabel}\`  ·  **Total Paid:** ${
       order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Verified Settlement'
     }`,
-  ].join('\n');
+    ...(ticketChannelId && !forBuyerDm ? [`**Ticket:** <#${ticketChannelId}>`] : []),
+  ];
 
-  if (thumb) {
+  const headerBlock = headerLines.join('\n');
+
+  if (heroMedia) {
     container.addSectionComponents(
       new SectionBuilder()
         .addTextDisplayComponents(new TextDisplayBuilder().setContent(headerBlock))
         .setThumbnailAccessory(
-          new ThumbnailBuilder().setURL(thumb).setDescription(`Receipt ${order.orderNumber}`)
+          new ThumbnailBuilder().setURL(heroMedia.url).setDescription(`Receipt ${order.orderNumber}`)
         )
     );
   } else {
@@ -615,19 +640,39 @@ function buildV2CompletionReceiptContainer({ order, appliedSales = [], actorName
 
   container.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(
-      ['### Itemized Summary & Catalog Sync', ...itemLines].join('\n')
+      ['### Itemized Summary & Catalog Sync', ...(itemLines.length > 0 ? itemLines : ['• Verified VortexShop Item'])].join('\n')
     )
   );
 
-  if (WEBSITE_URL) {
-    container.addActionRowComponents(
-      new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setLabel('Open Printable / PNG Receipt')
-          .setStyle(ButtonStyle.Link)
-          .setURL(`${WEBSITE_URL}/orders`)
+  if (media.entries.length > 0) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(
+        ...media.entries.map((entry) =>
+          new MediaGalleryItemBuilder().setURL(entry.url).setDescription(entry.description)
+        )
       )
     );
+  }
+
+  const linkButtons = [];
+  if (WEBSITE_URL) {
+    linkButtons.push(
+      new ButtonBuilder()
+        .setLabel('Open Printable / PNG Receipt')
+        .setStyle(ButtonStyle.Link)
+        .setURL(`${WEBSITE_URL}/orders`)
+    );
+  }
+  if (forBuyerDm && order.discordChannelUrl) {
+    linkButtons.push(
+      new ButtonBuilder()
+        .setLabel('View Ticket Channel')
+        .setStyle(ButtonStyle.Link)
+        .setURL(order.discordChannelUrl)
+    );
+  }
+  if (linkButtons.length > 0) {
+    container.addActionRowComponents(new ActionRowBuilder().addComponents(...linkButtons));
   }
 
   container.addTextDisplayComponents(
@@ -636,7 +681,7 @@ function buildV2CompletionReceiptContainer({ order, appliedSales = [], actorName
     )
   );
 
-  return container;
+  return { container, files: media.files };
 }
 
 function buildV2SetupPanelContainer() {
@@ -1114,14 +1159,34 @@ async function sendNotificationChannelOrderCard({
   appliedSales = [],
   actorName,
 }) {
-  if (!ORDER_NOTIFICATION_CHANNEL_ID) return;
+  if (!ORDER_NOTIFICATION_CHANNEL_ID) return false;
   const targetGuild = guild || (await getTargetGuild());
-  if (!targetGuild) return;
+  if (!targetGuild) return false;
 
   const notifChannel = await targetGuild.channels
     .fetch(ORDER_NOTIFICATION_CHANNEL_ID)
     .catch(() => null);
-  if (!notifChannel || !notifChannel.isTextBased()) return;
+  if (!notifChannel || !notifChannel.isTextBased()) return false;
+
+  if (mode === 'COMPLETED') {
+    const receiptBuilt = await buildV2CompletionReceiptContainer({
+      order,
+      appliedSales,
+      actorName: actorName || 'Staff',
+      ticketChannelId,
+      forBuyerDm: false,
+      filePrefix: 'notif_rcpt',
+    });
+    const sent = await notifChannel
+      .send({
+        components: [receiptBuilt.container],
+        files: receiptBuilt.files.length > 0 ? receiptBuilt.files : undefined,
+        flags: MessageFlags.IsComponentsV2,
+      })
+      .then(() => true)
+      .catch(() => false);
+    return sent;
+  }
 
   const customerMention = /^\d{15,22}$/.test(String(order.discordId || ''))
     ? `<@${order.discordId}>`
@@ -1133,57 +1198,20 @@ async function sendNotificationChannelOrderCard({
   );
 
   const itemSummary = items
-    .map((i) => {
-      const matched = findBestCatalogProduct(i.productName, i.productId);
-      const sale = appliedSales.find(
-        (s) =>
-          s.productId === i.productId ||
-          String(s.productName || '').toLowerCase() === String(i.productName || '').toLowerCase()
-      );
-      if (mode === 'COMPLETED' && (sale || matched)) {
-        const stockLabel = matched
-          ? matched.stock <= 0
-            ? 'Sold Out'
-            : `${matched.stock} left`
-          : 'Updated';
-        return `${i.productName} × ${i.quantity} (${stockLabel})`;
-      }
-      return `${i.productName} × ${i.quantity}`;
-    })
+    .map((i) => `${i.productName} × ${i.quantity}`)
     .join(', ')
     .slice(0, 240);
 
-  const notifContainer = new ContainerBuilder().setAccentColor(
-    mode === 'COMPLETED' ? 0x10b981 : 0x7c3aed
-  );
+  const notifContainer = new ContainerBuilder().setAccentColor(0x7c3aed);
 
-  const verifyCode = computeReceiptVerificationCode(order.orderNumber, order.createdAt);
-  const durationLabel =
-    mode === 'COMPLETED'
-      ? formatDurationCompact(order.createdAt, order.completedAt || new Date().toISOString())
-      : '';
-
-  const notifLines =
-    mode === 'COMPLETED'
-      ? [
-          `### Transaction Completed \`${order.orderNumber}\``,
-          `**Customer:** ${customerMention}  ·  **Receipt:** \`${verifyCode}\``,
-          `**Items:** ${itemSummary || 'Verified Item'}`,
-          `**Total Paid:** ${
-            order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Verified Settlement'
-          }  ·  **Completed In:** \`${durationLabel}\`${
-            actorName ? `  ·  **Staff:** \`${actorName}\`` : ''
-          }`,
-          ...(ticketChannelId ? [`**Ticket:** <#${ticketChannelId}>`] : []),
-        ]
-      : [
-          `### New Purchase Ticket \`${order.orderNumber}\``,
-          `**Customer:** ${customerMention}`,
-          `**Items:** ${itemSummary || 'Ticket Item'}`,
-          `**Total:** ${
-            order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Pending Quote'
-          }${ticketChannelId ? `  ·  **Channel:** <#${ticketChannelId}>` : ''}`,
-        ];
+  const notifLines = [
+    `### New Purchase Ticket \`${order.orderNumber}\``,
+    `**Customer:** ${customerMention}`,
+    `**Items:** ${itemSummary || 'Ticket Item'}`,
+    `**Total:** ${
+      order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Pending Quote'
+    }${ticketChannelId ? `  ·  **Channel:** <#${ticketChannelId}>` : ''}`,
+  ];
 
   const heroMedia = media.entries[0];
   if (heroMedia) {
@@ -1207,13 +1235,111 @@ async function sendNotificationChannelOrderCard({
     );
   }
 
-  await notifChannel
+  return await notifChannel
     .send({
       components: [notifContainer],
       files: media.files.length > 0 ? media.files : undefined,
       flags: MessageFlags.IsComponentsV2,
     })
-    .catch(() => {});
+    .then(() => true)
+    .catch(() => false);
+}
+
+async function sendBuyerReceiptDM({ order, appliedSales = [], actorName = 'Staff' }) {
+  const discordUserId = String(order?.discordId || '').trim();
+  if (!/^\d{15,22}$/.test(discordUserId)) {
+    return { sent: false, reason: 'No Discord user ID linked to order.' };
+  }
+  try {
+    const buyerUser = await client.users.fetch(discordUserId);
+    if (!buyerUser) {
+      return { sent: false, reason: 'Discord buyer user not found.' };
+    }
+    const dmBuilt = await buildV2CompletionReceiptContainer({
+      order,
+      appliedSales,
+      actorName,
+      forBuyerDm: true,
+      filePrefix: 'dm_rcpt',
+    });
+    await buyerUser.send({
+      components: [dmBuilt.container],
+      files: dmBuilt.files.length > 0 ? dmBuilt.files : undefined,
+      flags: MessageFlags.IsComponentsV2,
+    });
+    return { sent: true };
+  } catch (err) {
+    return {
+      sent: false,
+      reason: err instanceof Error ? err.message : 'Buyer has DMs disabled.',
+    };
+  }
+}
+
+async function dispatchCompletionReceipts({
+  guild,
+  order,
+  appliedSales = [],
+  actorName = 'Staff',
+  ticketChannel = null,
+  postToTicketChannel = true,
+}) {
+  if (!order) return { ticketSent: false, notificationSent: false, buyerDmSent: false };
+
+  state.dispatchedReceipts.add(order.orderNumber);
+  saveLocalState();
+
+  const targetGuild = guild || (await getTargetGuild());
+  let ticketSent = false;
+
+  if (postToTicketChannel) {
+    let ch = ticketChannel;
+    if (!ch && targetGuild && order.discordChannelId) {
+      ch = await targetGuild.channels.fetch(order.discordChannelId).catch(() => null);
+    }
+    if (ch && ch.isTextBased?.()) {
+      try {
+        const ticketBuilt = await buildV2CompletionReceiptContainer({
+          order,
+          appliedSales,
+          actorName,
+          forBuyerDm: false,
+          filePrefix: 'tkt_rcpt',
+        });
+        await ch.send({
+          components: [ticketBuilt.container],
+          files: ticketBuilt.files.length > 0 ? ticketBuilt.files : undefined,
+          flags: MessageFlags.IsComponentsV2,
+        });
+        ticketSent = true;
+      } catch {
+        ticketSent = false;
+      }
+    }
+  }
+
+  const notificationSent = await sendNotificationChannelOrderCard({
+    guild: targetGuild,
+    order,
+    items: order.items || [],
+    ticketChannelId: ticketChannel?.id || order.discordChannelId,
+    mode: 'COMPLETED',
+    appliedSales,
+    actorName,
+  });
+
+  const dmResult = await sendBuyerReceiptDM({
+    order,
+    appliedSales,
+    actorName,
+  });
+
+  return {
+    ticketSent,
+    notificationSent,
+    buyerDmSent: dmResult.sent,
+    buyerDmReason: dmResult.reason,
+  };
 }
 
 async function createSupportTicketChannel(discordUserId, username) {
@@ -1300,9 +1426,20 @@ async function syncWithWebsite() {
     if (Array.isArray(data.categories)) state.categories = data.categories;
     if (Array.isArray(data.products)) state.products = data.products;
 
+    const newlyCompletedOrders = [];
     if (Array.isArray(data.orders)) {
+      const hadExistingOrders = Object.keys(state.orders).length > 0;
       for (const ord of data.orders) {
+        const prev = state.orders[ord.orderNumber];
         state.orders[ord.orderNumber] = ord;
+        if (ord.status === 'COMPLETED' && !state.dispatchedReceipts.has(ord.orderNumber)) {
+          if (prev && prev.status !== 'COMPLETED') {
+            newlyCompletedOrders.push(ord);
+          } else if (!hadExistingOrders) {
+            // Seed historical completed orders on initial boot so old receipts aren't re-sent
+            state.dispatchedReceipts.add(ord.orderNumber);
+          }
+        }
       }
     }
 
@@ -1313,6 +1450,19 @@ async function syncWithWebsite() {
         await createPurchaseTicket(pending, pending.buyerNote, false);
       }
     }
+
+    if (newlyCompletedOrders.length > 0 && client.isReady()) {
+      for (const completedOrd of newlyCompletedOrders) {
+        console.log(`[VortexBot] Dispatching receipt for website-completed order ${completedOrd.orderNumber}`);
+        await dispatchCompletionReceipts({
+          order: completedOrd,
+          appliedSales: [],
+          actorName: 'Website Staff',
+          postToTicketChannel: true,
+        });
+      }
+    }
+
     saveLocalState();
   } finally {
     syncBusy = false;
@@ -1544,24 +1694,21 @@ activeClient.on('messageCreate', async (message) => {
       });
       const updatedOrder = synced?.order || order;
       const appliedSales = synced?.appliedSales?.length ? synced.appliedSales : localApplied;
-      const receiptCard = buildV2CompletionReceiptContainer({
-        order: updatedOrder,
-        appliedSales,
-        actorName: message.author.username,
-      });
-      await ch.send({
-        components: [receiptCard],
-        flags: MessageFlags.IsComponentsV2,
-      });
-      await sendNotificationChannelOrderCard({
+      const delivery = await dispatchCompletionReceipts({
         guild: ch.guild,
         order: updatedOrder,
-        items: updatedOrder.items || [],
-        ticketChannelId: ch.id,
-        mode: 'COMPLETED',
         appliedSales,
         actorName: message.author.username,
+        ticketChannel: ch,
+        postToTicketChannel: true,
       });
+      const deliveryNotes = [
+        delivery.notificationSent ? 'notification channel' : null,
+        delivery.buyerDmSent ? 'buyer DM' : null,
+      ].filter(Boolean);
+      if (deliveryNotes.length > 0) {
+        await message.reply(`Transaction completed! Receipt sent to ticket, ${deliveryNotes.join(' & ')}.`);
+      }
       return;
     }
 
@@ -2142,6 +2289,7 @@ activeClient.on('interactionCreate', async (interaction) => {
           saveLocalState();
         }
 
+        let receiptDelivery = null;
         if (updatedOrder) {
           try {
             const refreshedContainer = buildV2PurchaseTicketContainer({
@@ -2157,29 +2305,15 @@ activeClient.on('interactionCreate', async (interaction) => {
             // Ignore uneditable message errors
           }
 
-          if (newStatus === 'COMPLETED' && interaction.channel?.isTextBased?.()) {
-            try {
-              const receiptCard = buildV2CompletionReceiptContainer({
-                order: updatedOrder,
-                appliedSales,
-                actorName: interaction.user.username,
-              });
-              await interaction.channel.send({
-                components: [receiptCard],
-                flags: MessageFlags.IsComponentsV2,
-              });
-              await sendNotificationChannelOrderCard({
-                guild: interaction.guild,
-                order: updatedOrder,
-                items: updatedOrder.items || [],
-                ticketChannelId: interaction.channel.id,
-                mode: 'COMPLETED',
-                appliedSales,
-                actorName: interaction.user.username,
-              });
-            } catch {
-              // Ignore non-fatal post failure
-            }
+          if (newStatus === 'COMPLETED') {
+            receiptDelivery = await dispatchCompletionReceipts({
+              guild: interaction.guild,
+              order: updatedOrder,
+              appliedSales,
+              actorName: interaction.user.username,
+              ticketChannel: interaction.channel,
+              postToTicketChannel: true,
+            }).catch(() => null);
           }
         }
 
@@ -2188,10 +2322,23 @@ activeClient.on('interactionCreate', async (interaction) => {
             ? ` Catalog updated: ${appliedSales.map((s) => `${s.productName} (+${s.quantity} sold)`).join(', ')}.`
             : '';
 
+        const receiptTargets = [];
+        if (receiptDelivery?.ticketSent) receiptTargets.push('ticket');
+        if (receiptDelivery?.notificationSent) receiptTargets.push('notification channel');
+        if (receiptDelivery?.buyerDmSent) receiptTargets.push('buyer DM');
+        const receiptNote =
+          newStatus === 'COMPLETED'
+            ? receiptTargets.length > 0
+              ? ` Receipt sent to ${receiptTargets.join(', ')}.${
+                  !receiptDelivery?.buyerDmSent ? ' (Buyer DM unavailable — DMs may be closed.)' : ''
+                }`
+              : ''
+            : '';
+
         await interaction.editReply(
           `Order **${orderNumber}** updated to **${newStatus}**${
             synced ? ' and synced to VortexShop.' : '.'
-          }${soldNote}`
+          }${soldNote}${receiptNote}`
         );
       }
     }

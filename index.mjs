@@ -31,6 +31,9 @@ import {
 
 dotenv.config();
 
+// ============================================================================
+// CONFIGURATION
+// ============================================================================
 const BOT_TOKEN = sanitizeSecret(process.env.DISCORD_BOT_TOKEN || '');
 const GUILD_ID = (process.env.GUILD_ID || '').trim();
 const TICKET_CATEGORY_ID = (process.env.TICKET_CATEGORY_ID || '').trim();
@@ -40,12 +43,16 @@ const SUPPORT_CHANNEL_ID = (process.env.SUPPORT_CHANNEL_ID || '').trim();
 const WEBSITE_URL = (process.env.WEBSITE_URL || '').trim().replace(/\/$/, '');
 const VORTEX_BRIDGE_SECRET = (process.env.VORTEX_BRIDGE_SECRET || '').trim();
 const SYNC_INTERVAL_MS = Math.max(2500, Number(process.env.SYNC_INTERVAL_MS || 4000));
+const COMMAND_PREFIX = (process.env.COMMAND_PREFIX || '$').trim() || '$';
 
 if (!BOT_TOKEN) {
-  console.error('[VortexBot] Missing DISCORD_BOT_TOKEN in environment variables.');
+  console.error('[VortexBot] Missing DISCORD_BOT_TOKEN in .env');
   process.exit(1);
 }
 
+// ============================================================================
+// LOCAL STATE + WEBSITE BRIDGE SYNC
+// ============================================================================
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const LOCAL_STATE_PATH = path.join(DATA_DIR, 'bot-state.json');
 
@@ -136,6 +143,9 @@ async function bridgeRequest(endpoint, method = 'GET', body) {
   }
 }
 
+// ============================================================================
+// CATALOG MATCHING HELPERS
+// ============================================================================
 function findCatalogMatches(query = '') {
   const active = state.products.filter((p) => p.status !== 'unavailable');
   const q = String(query || '').trim().toLowerCase();
@@ -199,6 +209,9 @@ function formatStockText(liveProduct) {
   return liveProduct.stock > 0 ? `In Stock (${liveProduct.stock} left)` : 'Out of Stock';
 }
 
+// ============================================================================
+// COMPONENTS V2 BUILDERS
+// ============================================================================
 function buildV2ItemTrackerContainer({ item, liveProduct, requestedByDiscordId }) {
   const title = liveProduct?.name || item.productName;
   const category = liveProduct?.categoryName || item.categoryName || 'General';
@@ -593,9 +606,22 @@ function buildOpenItemTicketModal(
   return modal;
 }
 
-const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers],
-});
+// ============================================================================
+// DISCORD CLIENT & SLASH + PREFIX ($) COMMANDS
+// ============================================================================
+let client = createClientInstance(true);
+
+function createClientInstance(enableMessageContent) {
+  const intents = [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildMessages,
+  ];
+  if (enableMessageContent) {
+    intents.push(GatewayIntentBits.MessageContent);
+  }
+  return new Client({ intents });
+}
 
 function getSlashCommandsJson() {
   return [
@@ -687,13 +713,16 @@ function getSlashCommandsJson() {
   ].map((c) => c.toJSON());
 }
 
-function isStaffInteraction(interaction) {
-  const member = interaction.member;
+function isStaffMember(member) {
   if (!member) return false;
   if (STAFF_ROLE_ID && member.roles?.cache?.has(STAFF_ROLE_ID)) return true;
   if (member.permissions?.has(PermissionFlagsBits.ManageChannels)) return true;
   if (member.permissions?.has(PermissionFlagsBits.Administrator)) return true;
   return false;
+}
+
+function isStaffInteraction(interaction) {
+  return isStaffMember(interaction.member);
 }
 
 async function getTargetGuild() {
@@ -774,7 +803,7 @@ async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = tr
 
   const guild = await getTargetGuild();
   if (!guild) {
-    return { ticketStatus: 'FAILED', note: 'Target Discord guild not found. Check GUILD_ID.' };
+    return { ticketStatus: 'FAILED', note: 'Target Discord guild not found. Check GUILD_ID in .env.' };
   }
 
   try {
@@ -969,6 +998,9 @@ async function createSupportTicketChannel(discordUserId, username) {
   return channel;
 }
 
+// ============================================================================
+// WEBSITE SYNC POLLER
+// ============================================================================
 let syncBusy = false;
 
 async function syncWithWebsite() {
@@ -1000,20 +1032,24 @@ async function syncWithWebsite() {
   }
 }
 
-client.once('clientReady', async () => {
-  console.log(`[VortexBot] Logged in as ${client.user.tag}`);
+// ============================================================================
+// EVENT HANDLERS
+// ============================================================================
+function bindClientListeners(activeClient) {
+activeClient.once('clientReady', async () => {
+  console.log(`[VortexBot] Logged in as ${activeClient.user.tag} (Prefix: "${COMMAND_PREFIX}")`);
 
   const guild = await getTargetGuild();
   try {
     const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
     const commands = getSlashCommandsJson();
     if (guild) {
-      await rest.put(Routes.applicationGuildCommands(client.user.id, guild.id), {
+      await rest.put(Routes.applicationGuildCommands(activeClient.user.id, guild.id), {
         body: commands,
       });
       console.log(`[VortexBot] Registered ${commands.length} slash commands to guild "${guild.name}".`);
     } else {
-      await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
+      await rest.put(Routes.applicationCommands(activeClient.user.id), { body: commands });
       console.log(`[VortexBot] Registered ${commands.length} global slash commands.`);
     }
   } catch (err) {
@@ -1024,8 +1060,263 @@ client.once('clientReady', async () => {
   setInterval(syncWithWebsite, SYNC_INTERVAL_MS);
 });
 
-client.on('interactionCreate', async (interaction) => {
+activeClient.on('messageCreate', async (message) => {
   try {
+    if (!message.guild || message.author.bot) return;
+    if (!message.content || !message.content.startsWith(COMMAND_PREFIX)) return;
+
+    const rawBody = message.content.slice(COMMAND_PREFIX.length).trim();
+    if (!rawBody) return;
+
+    const parts = rawBody.split(/\s+/);
+    const cmd = (parts[0] || '').toLowerCase();
+    const restArgs = rawBody.slice(cmd.length).trim();
+
+    console.log(`[VortexBot] Prefix command "${COMMAND_PREFIX}${cmd}" from @${message.author.username}`);
+
+    if (cmd === 'help') {
+      const container = new ContainerBuilder()
+        .setAccentColor(0x7c3aed)
+        .addTextDisplayComponents(
+          new TextDisplayBuilder().setContent(
+            [
+              `# VortexShop Bot — Commands (Prefix \`${COMMAND_PREFIX}\` & \`/\`)`,
+              `• \`${COMMAND_PREFIX}ticket <item>\` — Open a private purchase ticket & auto-track an item`,
+              `• \`${COMMAND_PREFIX}track <item>\` — Post a V2 item card with price, stock, image & Buy button`,
+              `• \`${COMMAND_PREFIX}stock [query]\` — Browse live inventory with instant Buy buttons`,
+              `• \`${COMMAND_PREFIX}order <order_id>\` — Inspect order status & items`,
+              `• \`${COMMAND_PREFIX}close\` — Close the active ticket channel`,
+              `• \`${COMMAND_PREFIX}setup\` *(Staff)* — Deploy the Components V2 ticket & storefront panel`,
+              `• \`${COMMAND_PREFIX}addstaff @user\` / \`${COMMAND_PREFIX}remove @user\` *(Staff)* — Manage ticket members`,
+              `• \`${COMMAND_PREFIX}status\` *(Staff)* — View bot connection & catalog sync telemetry`,
+            ].join('\n')
+          )
+        );
+      await message.reply({ components: [container], flags: MessageFlags.IsComponentsV2 });
+      return;
+    }
+
+    if (cmd === 'stock') {
+      const container = buildV2StockPreviewContainer(restArgs);
+      await message.reply({ components: [container], flags: MessageFlags.IsComponentsV2 });
+      return;
+    }
+
+    if (cmd === 'track') {
+      if (!restArgs) {
+        await message.reply(`Usage: \`${COMMAND_PREFIX}track <item name>\``);
+        return;
+      }
+      const matched = findBestCatalogProduct(restArgs);
+      if (!matched) {
+        await message.reply(
+          `No active catalog item matched "${restArgs}". Use \`${COMMAND_PREFIX}ticket ${restArgs}\` to open a custom item request.`
+        );
+        return;
+      }
+      const v2Card = buildV2ItemTrackerContainer({
+        item: {
+          productId: matched.id,
+          productName: matched.name,
+          categoryName: matched.categoryName,
+          imageUrl: matched.primaryImageUrl,
+          unitPriceCents: matched.priceCents,
+          quantity: 1,
+        },
+        liveProduct: matched,
+        requestedByDiscordId: message.author.id,
+      });
+      await message.reply({ components: [v2Card], flags: MessageFlags.IsComponentsV2 });
+      return;
+    }
+
+    if (cmd === 'ticket') {
+      if (!restArgs) {
+        const ch = await createSupportTicketChannel(message.author.id, message.author.username);
+        if (!ch) {
+          await message.reply('Ticket creation unavailable. Check GUILD_ID & TICKET_CATEGORY_ID.');
+          return;
+        }
+        await message.reply(`Your ticket is ready: <#${ch.id}> (Use \`${COMMAND_PREFIX}ticket <item name>\` next time to auto-track an item!)`);
+        return;
+      }
+      const order = createOrderFromDiscordItem({
+        discordId: message.author.id,
+        discordUsername: message.author.username,
+        itemName: restArgs,
+        quantity: 1,
+      });
+      const result = await createPurchaseTicket(order, undefined, true);
+      if (!result.channelId) {
+        await message.reply(`Unable to create ticket channel: ${result.note}`);
+        return;
+      }
+      await message.reply(
+        `Private auto-tracked ticket created for **${order.items[0].productName}**: <#${result.channelId}>`
+      );
+      return;
+    }
+
+    if (cmd === 'order') {
+      if (!restArgs) {
+        await message.reply(`Usage: \`${COMMAND_PREFIX}order #VS-1024\``);
+        return;
+      }
+      const rawId = restArgs.trim().toUpperCase();
+      const normalized = rawId.startsWith('#') ? rawId : `#${rawId}`;
+      const order =
+        Object.values(state.orders).find(
+          (o) =>
+            o.orderNumber.toUpperCase() === normalized ||
+            o.orderNumber.toUpperCase() === rawId ||
+            o.id === rawId
+        ) || null;
+      if (!order) {
+        await message.reply(`Order \`${normalized}\` was not found.`);
+        return;
+      }
+      if (!isStaffMember(message.member) && order.discordId !== message.author.id) {
+        await message.reply('You can only view your own VortexShop orders.');
+        return;
+      }
+      const container = new ContainerBuilder()
+        .setAccentColor(0x7c3aed)
+        .addTextDisplayComponents(
+          new TextDisplayBuilder().setContent(
+            [
+              `## VortexShop Order \`${order.orderNumber}\``,
+              `**Customer:** <@${order.discordId}> (${order.discordUsername})`,
+              `**Status:** \`${order.status}\` · **Total:** ${
+                order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Pending Quote'
+              }`,
+              '',
+              '**Items:**',
+              ...order.items.map(
+                (i) =>
+                  `• **${i.productName}** (${i.categoryName}) × ${i.quantity} — ${
+                    i.unitPriceCents > 0 ? formatCents(i.unitPriceCents * i.quantity) : 'Custom'
+                  }`
+              ),
+            ].join('\n')
+          )
+        );
+      await message.reply({ components: [container], flags: MessageFlags.IsComponentsV2 });
+      return;
+    }
+
+    if (cmd === 'close') {
+      const ch = message.channel;
+      if (!ch || !ch.name?.startsWith('ticket-')) {
+        await message.reply('This command can only be used inside a ticket channel.');
+        return;
+      }
+      const order = Object.values(state.orders).find((o) => o.discordChannelId === ch.id);
+      if (order) {
+        order.ticketStatus = 'CLOSED';
+        saveLocalState();
+        await bridgeRequest('/api/bot-bridge/order-status', 'POST', {
+          orderNumber: order.orderNumber,
+          ticketStatus: 'CLOSED',
+          actor: `Discord:${message.author.username}`,
+          note: `Closed via ${COMMAND_PREFIX}close command`,
+        });
+      }
+      await message.reply('Closing ticket channel in 3 seconds...');
+      setTimeout(() => ch.delete('Ticket closed via $close').catch(() => {}), 3000);
+      return;
+    }
+
+    // Staff-only prefix commands below
+    if (!['setup', 'status', 'addstaff', 'remove'].includes(cmd)) return;
+
+    if (!isStaffMember(message.member)) {
+      await message.reply('Restricted: Only authorized VortexShop staff can run this command.');
+      return;
+    }
+
+    if (cmd === 'status') {
+      const guild = await getTargetGuild();
+      const activeTickets = Object.values(state.orders).filter((o) => o.ticketStatus === 'OPEN').length;
+      const container = new ContainerBuilder()
+        .setAccentColor(0x10b981)
+        .addTextDisplayComponents(
+          new TextDisplayBuilder().setContent(
+            [
+              '## VortexShop Self-Hosted Bot Telemetry',
+              `**Status:** \`ONLINE\` · **Prefix:** \`${COMMAND_PREFIX}\` · **Guild:** ${guild?.name || 'Unlinked'}`,
+              `**Active Tickets:** \`${activeTickets}\` · **Synced Items:** \`${state.products.length}\``,
+              `**Website Bridge:** ${WEBSITE_URL ? `\`${WEBSITE_URL}\`` : '`Local Offline Mode`'}`,
+            ].join('\n')
+          )
+        );
+      await message.reply({ components: [container], flags: MessageFlags.IsComponentsV2 });
+      return;
+    }
+
+    if (cmd === 'setup') {
+      const targetChannelId = SUPPORT_CHANNEL_ID || message.channelId;
+      const channel = await message.guild?.channels.fetch(targetChannelId).catch(() => null);
+      if (!channel || !channel.isTextBased()) {
+        await message.reply('Support channel not found. Verify SUPPORT_CHANNEL_ID or run `$setup` inside a text channel.');
+        return;
+      }
+      await syncWithWebsite();
+      const panelContainer = buildV2SetupPanelContainer();
+      await channel.send({
+        components: [panelContainer],
+        flags: MessageFlags.IsComponentsV2,
+      });
+      await message.reply(`Components V2 Purchase & Item Ticket Panel deployed in <#${channel.id}>.`);
+      return;
+    }
+
+    if (cmd === 'addstaff') {
+      const targetMember = message.mentions.users.first();
+      const ch = message.channel;
+      if (!targetMember) {
+        await message.reply(`Usage: \`${COMMAND_PREFIX}addstaff @user\``);
+        return;
+      }
+      if (!ch || !ch.name?.startsWith('ticket-')) {
+        await message.reply('Use inside a ticket channel.');
+        return;
+      }
+      await ch.permissionOverwrites.edit(targetMember.id, {
+        ViewChannel: true,
+        SendMessages: true,
+        ReadMessageHistory: true,
+      });
+      await message.reply(`Added <@${targetMember.id}> to <#${ch.id}>.`);
+      return;
+    }
+
+    if (cmd === 'remove') {
+      const targetMember = message.mentions.users.first();
+      const ch = message.channel;
+      if (!targetMember) {
+        await message.reply(`Usage: \`${COMMAND_PREFIX}remove @user\``);
+        return;
+      }
+      if (!ch || !ch.name?.startsWith('ticket-')) {
+        await message.reply('Use inside a ticket channel.');
+        return;
+      }
+      await ch.permissionOverwrites.delete(targetMember.id);
+      await message.reply(`Removed <@${targetMember.id}> from <#${ch.id}>.`);
+    }
+  } catch (err) {
+    console.error('[VortexBot] Prefix command error:', err);
+    await message.reply(`Error: ${err instanceof Error ? err.message : 'Command failed'}`).catch(() => {});
+  }
+});
+
+activeClient.on('interactionCreate', async (interaction) => {
+  try {
+    console.log(
+      `[VortexBot] Interaction received: type=${interaction.type} name=${
+        interaction.isChatInputCommand() ? interaction.commandName : interaction.customId || 'unknown'
+      }`
+    );
     if (interaction.isAutocomplete()) {
       const focused = interaction.options.getFocused(true);
       if (focused.name !== 'item') {
@@ -1212,6 +1503,7 @@ client.on('interactionCreate', async (interaction) => {
         return;
       }
 
+      // Defer IMMEDIATELY within 3 seconds for all staff commands (/setup, /status, /addstaff, /remove)
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
       if (!isStaffInteraction(interaction)) {
@@ -1246,7 +1538,7 @@ client.on('interactionCreate', async (interaction) => {
         const channel = await interaction.guild?.channels.fetch(targetChannelId).catch(() => null);
         if (!channel || !channel.isTextBased()) {
           await interaction.editReply(
-            'Support channel not found. Verify SUPPORT_CHANNEL_ID or run /setup inside a text channel.'
+            'Support channel not found. Verify SUPPORT_CHANNEL_ID in .env or run /setup inside a text channel.'
           );
           return;
         }
@@ -1436,7 +1728,7 @@ client.on('interactionCreate', async (interaction) => {
         );
         if (!ch) {
           await interaction.editReply(
-            'Ticket creation unavailable. Check GUILD_ID & TICKET_CATEGORY_ID.'
+            'Ticket creation unavailable. Check GUILD_ID & TICKET_CATEGORY_ID in .env.'
           );
           return;
         }
@@ -1532,6 +1824,7 @@ client.on('interactionCreate', async (interaction) => {
     }
   }
 });
+}
 
 // Render.com Web Service Health Check Server (binds immediately when PORT is provided)
 const HEALTH_PORT = process.env.PORT ? Number(process.env.PORT) : 0;
@@ -1543,6 +1836,7 @@ if (HEALTH_PORT > 0) {
         JSON.stringify({
           ok: true,
           service: 'vortexshop-discord-bot',
+          prefix: COMMAND_PREFIX,
           botReady: client.isReady(),
           botTag: client.user?.tag || null,
           guilds: client.guilds.cache.size,
@@ -1575,7 +1869,23 @@ process.on('uncaughtException', (err) => {
   console.error('[VortexBot] Uncaught exception:', err);
 });
 
-client.login(BOT_TOKEN).catch((err) => {
-  console.error('[VortexBot] Login failed:', err.message);
-  process.exit(1);
-});
+async function startBot(withMessageContent = true) {
+  client = createClientInstance(withMessageContent);
+  bindClientListeners(client);
+  try {
+    await client.login(BOT_TOKEN);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (withMessageContent && /disallowed intents/i.test(msg)) {
+      console.warn(
+        `[VortexBot] Message Content Intent is disabled in Discord Developer Portal -> Bot. Retrying without prefix (${COMMAND_PREFIX}) listener. Enable "Message Content Intent" to use ${COMMAND_PREFIX} commands!`
+      );
+      await client.destroy().catch(() => {});
+      return startBot(false);
+    }
+    console.error('[VortexBot] Login failed:', msg);
+    process.exit(1);
+  }
+}
+
+startBot(true);

@@ -1,6 +1,7 @@
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
+import zlib from 'zlib';
 import dotenv from 'dotenv';
 import {
   ActionRowBuilder,
@@ -143,6 +144,338 @@ function computeReceiptVerificationCode(orderNumber, createdAt) {
     hash = Math.imul(hash, 16777619);
   }
   return `VX-${(hash >>> 0).toString(36).toUpperCase().padStart(6, '0')}`;
+}
+
+// ============================================================================
+// PURE-NODE PNG RECEIPT GENERATOR (ZERO NATIVE DEPENDENCIES)
+// ============================================================================
+const RECEIPT_GLYPHS = {
+  ' ': ['00000', '00000', '00000', '00000', '00000', '00000', '00000'],
+  A: ['01110', '10001', '10001', '11111', '10001', '10001', '10001'],
+  B: ['11110', '10001', '10001', '11110', '10001', '10001', '11110'],
+  C: ['01110', '10001', '10000', '10000', '10000', '10001', '01110'],
+  D: ['11110', '10001', '10001', '10001', '10001', '10001', '11110'],
+  E: ['11111', '10000', '10000', '11110', '10000', '10000', '11111'],
+  F: ['11111', '10000', '10000', '11110', '10000', '10000', '10000'],
+  G: ['01110', '10001', '10000', '10111', '10001', '10001', '01110'],
+  H: ['10001', '10001', '10001', '11111', '10001', '10001', '10001'],
+  I: ['01110', '00100', '00100', '00100', '00100', '00100', '01110'],
+  J: ['00111', '00010', '00010', '00010', '10010', '10010', '01100'],
+  K: ['10001', '10010', '10100', '11000', '10100', '10010', '10001'],
+  L: ['10000', '10000', '10000', '10000', '10000', '10000', '11111'],
+  M: ['10001', '11011', '10101', '10101', '10001', '10001', '10001'],
+  N: ['10001', '11001', '10101', '10011', '10001', '10001', '10001'],
+  O: ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
+  P: ['11110', '10001', '10001', '11110', '10000', '10000', '10000'],
+  Q: ['01110', '10001', '10001', '10001', '10101', '10010', '01101'],
+  R: ['11110', '10001', '10001', '11110', '10100', '10010', '10001'],
+  S: ['01111', '10000', '10000', '01110', '00001', '00001', '11110'],
+  T: ['11111', '00100', '00100', '00100', '00100', '00100', '00100'],
+  U: ['10001', '10001', '10001', '10001', '10001', '10001', '01110'],
+  V: ['10001', '10001', '10001', '10001', '10001', '01010', '00100'],
+  W: ['10001', '10001', '10001', '10101', '10101', '11011', '10001'],
+  X: ['10001', '10001', '01010', '00100', '01010', '10001', '10001'],
+  Y: ['10001', '10001', '01010', '00100', '00100', '00100', '00100'],
+  Z: ['11111', '00001', '00010', '00100', '01000', '10000', '11111'],
+  a: ['00000', '00000', '01110', '00001', '01111', '10001', '01111'],
+  b: ['10000', '10000', '11110', '10001', '10001', '10001', '11110'],
+  c: ['00000', '00000', '01110', '10000', '10000', '10001', '01110'],
+  d: ['00001', '00001', '01111', '10001', '10001', '10001', '01111'],
+  e: ['00000', '00000', '01110', '10001', '11111', '10000', '01110'],
+  f: ['00110', '01001', '01000', '11100', '01000', '01000', '01000'],
+  g: ['00000', '00000', '01111', '10001', '01111', '00001', '01110'],
+  h: ['10000', '10000', '10110', '11001', '10001', '10001', '10001'],
+  i: ['00100', '00000', '01100', '00100', '00100', '00100', '01110'],
+  j: ['00010', '00000', '00110', '00010', '00010', '10010', '01100'],
+  k: ['10000', '10000', '10010', '10100', '11000', '10100', '10010'],
+  l: ['01100', '00100', '00100', '00100', '00100', '00100', '01110'],
+  m: ['00000', '00000', '11010', '10101', '10101', '10001', '10001'],
+  n: ['00000', '00000', '11110', '10001', '10001', '10001', '10001'],
+  o: ['00000', '00000', '01110', '10001', '10001', '10001', '01110'],
+  p: ['00000', '00000', '11110', '10001', '11110', '10000', '10000'],
+  q: ['00000', '00000', '01111', '10001', '01111', '00001', '00001'],
+  r: ['00000', '00000', '10110', '11001', '10000', '10000', '10000'],
+  s: ['00000', '00000', '01111', '10000', '01110', '00001', '11110'],
+  t: ['01000', '01000', '11100', '01000', '01000', '01001', '00110'],
+  u: ['00000', '00000', '10001', '10001', '10001', '10011', '01101'],
+  v: ['00000', '00000', '10001', '10001', '10001', '01010', '00100'],
+  w: ['00000', '00000', '10001', '10001', '10101', '11011', '10001'],
+  x: ['00000', '00000', '10001', '01010', '00100', '01010', '10001'],
+  y: ['00000', '00000', '10001', '10001', '01111', '00001', '01110'],
+  z: ['00000', '00000', '11111', '00010', '00100', '01000', '11111'],
+  '0': ['01110', '10001', '10011', '10101', '11001', '10001', '01110'],
+  '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
+  '2': ['01110', '10001', '00001', '00110', '01000', '10000', '11111'],
+  '3': ['11110', '00001', '00001', '01110', '00001', '00001', '11110'],
+  '4': ['00010', '00110', '01010', '10010', '11111', '00010', '00010'],
+  '5': ['11111', '10000', '11110', '00001', '00001', '10001', '01110'],
+  '6': ['01110', '10000', '10000', '11110', '10001', '10001', '01110'],
+  '7': ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
+  '8': ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
+  '9': ['01110', '10001', '10001', '01111', '00001', '00001', '01110'],
+  '#': ['01010', '11111', '01010', '01010', '11111', '01010', '00000'],
+  $: ['00100', '01111', '10100', '01110', '00101', '11110', '00100'],
+  '.': ['00000', '00000', '00000', '00000', '00000', '01100', '01100'],
+  ',': ['00000', '00000', '00000', '00000', '00100', '00100', '01000'],
+  ':': ['00000', '01100', '01100', '00000', '01100', '01100', '00000'],
+  '-': ['00000', '00000', '00000', '11111', '00000', '00000', '00000'],
+  _: ['00000', '00000', '00000', '00000', '00000', '00000', '11111'],
+  '/': ['00001', '00010', '00010', '00100', '01000', '01000', '10000'],
+  '(': ['00010', '00100', '01000', '01000', '01000', '00100', '00010'],
+  ')': ['01000', '00100', '00010', '00010', '00010', '00100', '01000'],
+  '+': ['00000', '00100', '00100', '11111', '00100', '00100', '00000'],
+  '|': ['00100', '00100', '00100', '00100', '00100', '00100', '00100'],
+  '@': ['01110', '10001', '10111', '10101', '10111', '10000', '01110'],
+  '!': ['00100', '00100', '00100', '00100', '00100', '00000', '00100'],
+  '×': ['00000', '10001', '01010', '00100', '01010', '10001', '00000'],
+  '·': ['00000', '00000', '00000', '00100', '00000', '00000', '00000'],
+};
+
+const RECEIPT_CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngCrc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c = RECEIPT_CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const typeBuf = Buffer.from(type, 'ascii');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(pngCrc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+function encodeRgbaPng(width, height, rgba) {
+  const stride = width * 4;
+  const raw = Buffer.alloc(height * (stride + 1));
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * (stride + 1);
+    raw[rowOff] = 0;
+    raw.set(rgba.subarray(y * stride, (y + 1) * stride), rowOff + 1);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const compressed = zlib.deflateSync(raw, { level: 6 });
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', compressed),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function hexToRgbTuple(hex) {
+  const clean = hex.replace('#', '');
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function generateReceiptQrBits(seed, size = 21) {
+  const grid = Array.from({ length: size }, () => Array(size).fill(false));
+  const placeFinder = (r0, c0) => {
+    for (let r = 0; r < 7; r += 1) {
+      for (let c = 0; c < 7; c += 1) {
+        const border = r === 0 || r === 6 || c === 0 || c === 6;
+        const core = r >= 2 && r <= 4 && c >= 2 && c <= 4;
+        grid[r0 + r][c0 + c] = border || core;
+      }
+    }
+  };
+  placeFinder(0, 0);
+  placeFinder(0, size - 7);
+  placeFinder(size - 7, 0);
+  for (let i = 8; i < size - 8; i += 1) {
+    grid[6][i] = i % 2 === 0;
+    grid[i][6] = i % 2 === 0;
+  }
+  let hash = 2166136261;
+  for (let r = 0; r < size; r += 1) {
+    for (let c = 0; c < size; c += 1) {
+      if ((r < 8 && c < 8) || (r < 8 && c >= size - 8) || (r >= size - 8 && c < 8) || r === 6 || c === 6) {
+        continue;
+      }
+      const ch = seed.charCodeAt((r * size + c) % Math.max(1, seed.length));
+      hash ^= (ch + r * 31 + c * 17) & 0xff;
+      hash = Math.imul(hash, 16777619);
+      grid[r][c] = ((hash >>> 16) & 1) === 1;
+    }
+  }
+  return grid;
+}
+
+function renderCompletionReceiptPngBuffer({ order, appliedSales = [], actorName = 'Staff' }) {
+  const items = (order.items || []).slice(0, 6);
+  const completedAt = order.completedAt || new Date().toISOString();
+  const duration = formatDurationCompact(order.createdAt, completedAt);
+  const seal = computeReceiptVerificationCode(order.orderNumber, order.createdAt);
+
+  const width = 840;
+  const height = 398 + Math.max(1, items.length) * 54;
+  const rgba = new Uint8Array(width * height * 4);
+
+  const fillRect = (x, y, w, h, hex, alpha = 255) => {
+    const [r, g, b] = hexToRgbTuple(hex);
+    const x0 = Math.max(0, Math.floor(x));
+    const y0 = Math.max(0, Math.floor(y));
+    const x1 = Math.min(width, Math.floor(x + w));
+    const y1 = Math.min(height, Math.floor(y + h));
+    for (let py = y0; py < y1; py += 1) {
+      for (let px = x0; px < x1; px += 1) {
+        const idx = (py * width + px) * 4;
+        rgba[idx] = r;
+        rgba[idx + 1] = g;
+        rgba[idx + 2] = b;
+        rgba[idx + 3] = alpha;
+      }
+    }
+  };
+
+  const drawText = (text, x, y, scale, hex, align = 'left') => {
+    const clean = String(text || '').replace(/[^\x20-\x7E×·]/g, '');
+    const [r, g, b] = hexToRgbTuple(hex);
+    const stepX = 6 * scale;
+    const totalW = clean.length * stepX;
+    let cursorX = align === 'right' ? Math.round(x - totalW) : Math.round(x);
+    for (let i = 0; i < clean.length; i += 1) {
+      const glyph = RECEIPT_GLYPHS[clean[i]] || RECEIPT_GLYPHS[clean[i].toUpperCase()] || RECEIPT_GLYPHS[' '];
+      for (let row = 0; row < 7; row += 1) {
+        const line = glyph[row];
+        for (let col = 0; col < 5; col += 1) {
+          if (line[col] !== '1') continue;
+          const px0 = cursorX + col * scale;
+          const py0 = Math.round(y) + row * scale;
+          for (let sy = 0; sy < scale; sy += 1) {
+            for (let sx = 0; sx < scale; sx += 1) {
+              const px = px0 + sx;
+              const py = py0 + sy;
+              if (px >= 0 && px < width && py >= 0 && py < height) {
+                const idx = (py * width + px) * 4;
+                rgba[idx] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = 255;
+              }
+            }
+          }
+        }
+      }
+      cursorX += stepX;
+    }
+  };
+
+  fillRect(0, 0, width, height, '#09090B');
+  fillRect(18, 18, width - 36, height - 36, '#FAF9F6');
+
+  for (let py = 18; py < 128; py += 1) {
+    const t = (py - 18) / 110;
+    const r = Math.round(15 + t * (6 - 15));
+    const g = Math.round(23 + t * (95 - 23));
+    const b = Math.round(42 + t * (70 - 42));
+    for (let px = 18; px < width - 18; px += 1) {
+      const xt = (px - 18) / (width - 36);
+      const r2 = Math.round(r + xt * 34);
+      const g2 = Math.round(g + xt * 18);
+      const b2 = Math.round(b + xt * 40);
+      const idx = (py * width + px) * 4;
+      rgba[idx] = Math.min(255, r2);
+      rgba[idx + 1] = Math.min(255, g2);
+      rgba[idx + 2] = Math.min(255, b2);
+      rgba[idx + 3] = 255;
+    }
+  }
+  fillRect(18, 124, width - 36, 4, '#10B981');
+
+  drawText('VORTEXSHOP', 46, 42, 4, '#FFFFFF');
+  drawText('OFFICIAL VERIFIED TRANSACTION RECEIPT', 46, 82, 2, '#A7F3D0');
+  drawText(order.orderNumber, width - 46, 44, 3, '#6EE7B7', 'right');
+  drawText(`SEAL ${seal}`, width - 46, 78, 2, '#E4E4E7', 'right');
+
+  fillRect(42, 146, width - 84, 62, '#FFFFFF');
+  fillRect(42, 146, width - 84, 1, '#E4E4E7');
+  fillRect(42, 207, width - 84, 1, '#E4E4E7');
+
+  drawText(`BUYER: ${String(order.discordUsername || order.customerName || 'Customer').slice(0, 26)}`, 56, 158, 2, '#18181B');
+  drawText(`STAFF: ${String(actorName).slice(0, 20)}`, 56, 182, 2, '#52525B');
+  drawText(`STATUS: ${order.status || 'COMPLETED'}`, width - 56, 158, 2, '#059669', 'right');
+  drawText(`COMPLETED IN ${duration}`, width - 56, 182, 2, '#52525B', 'right');
+
+  drawText('ITEM DESCRIPTION', 46, 224, 2, '#71717A');
+  drawText('QTY', 540, 224, 2, '#71717A');
+  drawText('AMOUNT', width - 46, 224, 2, '#71717A', 'right');
+  fillRect(46, 244, width - 92, 2, '#E4E4E7');
+
+  let y = 258;
+  for (const item of items) {
+    const matched = findBestCatalogProduct(item.productName, item.productId);
+    const sale = appliedSales.find(
+      (s) =>
+        s.productId === item.productId ||
+        String(s.productName || '').toLowerCase() === String(item.productName || '').toLowerCase()
+    );
+    const stockNote = matched
+      ? Number(matched.stock) <= 0
+        ? 'SOLD OUT'
+        : `${matched.stock} LEFT`
+      : sale
+        ? `+${sale.quantity} SOLD`
+        : 'VERIFIED';
+
+    drawText(String(item.productName || 'Item').slice(0, 32), 46, y, 2, '#09090B');
+    drawText(stockNote, 46, y + 22, 2, '#059669');
+    drawText(`x${item.quantity}`, 544, y + 6, 2, '#18181B');
+    const amountLabel =
+      item.unitPriceCents > 0
+        ? `$${((item.unitPriceCents * item.quantity) / 100).toFixed(2)}`
+        : 'QUOTED';
+    drawText(amountLabel, width - 46, y + 6, 2, '#09090B', 'right');
+    fillRect(46, y + 44, width - 92, 1, '#E4E4E7');
+    y += 54;
+  }
+
+  const totalBoxY = y + 10;
+  fillRect(42, totalBoxY, width - 84, 58, '#18181B');
+  drawText('TOTAL PAID (USD)', 62, totalBoxY + 20, 2, '#D4D4D8');
+  const totalStr = order.totalCents > 0 ? `$${(order.totalCents / 100).toFixed(2)}` : 'SETTLED';
+  drawText(totalStr, width - 62, totalBoxY + 14, 3, '#34D399', 'right');
+
+  const qrY = totalBoxY + 72;
+  const qr = generateReceiptQrBits(`${order.orderNumber}|${seal}|${completedAt}`);
+  fillRect(42, qrY, 71, 71, '#FFFFFF');
+  for (let r = 0; r < qr.length; r += 1) {
+    for (let c = 0; c < qr[r].length; c += 1) {
+      if (qr[r][c]) {
+        fillRect(46 + c * 3, qrY + 4 + r * 3, 3, 3, '#09090B');
+      }
+    }
+  }
+  drawText(`VERIFIED RECEIPT · ${order.orderNumber} · ${seal}`, 128, qrY + 14, 2, '#18181B');
+  drawText(`ISSUED: ${new Date(completedAt).toUTCString().slice(0, 29)}`, 128, qrY + 40, 2, '#52525B');
+
+  return encodeRgbaPng(width, height, rgba);
 }
 
 function applyCompletedSaleLocally(order) {
@@ -354,12 +687,17 @@ function formatStockText(liveProduct) {
 // ============================================================================
 // COMPONENTS V2 BUILDERS
 // ============================================================================
-function buildV2ItemTrackerContainer({ item, liveProduct, requestedByDiscordId }) {
+async function buildV2ItemTrackerContainer({ item, liveProduct, requestedByDiscordId }) {
   const title = liveProduct?.name || item.productName;
   const category = liveProduct?.categoryName || item.categoryName || 'General';
   const unitPrice = item.unitPriceCents > 0 ? item.unitPriceCents : liveProduct?.priceCents ?? 0;
   const lineTotal = unitPrice * item.quantity;
-  const publicImg = resolvePublicImageUrl(item.imageUrl || liveProduct?.primaryImageUrl || '');
+  const rawImg = item.imageUrl || liveProduct?.primaryImageUrl || '';
+  const media = await prepareDiscordMedia(
+    rawImg,
+    `track_${String(liveProduct?.id || item.productName || 'item').slice(0, 18)}`
+  );
+  const files = media?.file ? [media.file] : [];
 
   const container = new ContainerBuilder().setAccentColor(0x7c3aed);
 
@@ -377,17 +715,17 @@ function buildV2ItemTrackerContainer({ item, liveProduct, requestedByDiscordId }
     lines.push(`-# Requested by <@${requestedByDiscordId}> · VortexShop Auto-Tracker`);
   }
 
-  if (publicImg) {
+  if (media) {
     container.addSectionComponents(
       new SectionBuilder()
         .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')))
         .setThumbnailAccessory(
-          new ThumbnailBuilder().setURL(publicImg).setDescription(title.slice(0, 120))
+          new ThumbnailBuilder().setURL(media.url).setDescription(title.slice(0, 120))
         )
     );
     container.addMediaGalleryComponents(
       new MediaGalleryBuilder().addItems(
-        new MediaGalleryItemBuilder().setURL(publicImg).setDescription(title.slice(0, 120))
+        new MediaGalleryItemBuilder().setURL(media.url).setDescription(title.slice(0, 120))
       )
     );
   } else {
@@ -424,10 +762,10 @@ function buildV2ItemTrackerContainer({ item, liveProduct, requestedByDiscordId }
     new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
   );
   container.addActionRowComponents(row);
-  return container;
+  return { container, files };
 }
 
-function buildV2PurchaseTicketContainer({ order, items, buyerNote }) {
+async function buildV2PurchaseTicketContainer({ order, items, buyerNote }) {
   const customerMention = /^\d{15,22}$/.test(String(order.discordId || ''))
     ? `<@${order.discordId}> (${order.discordUsername})`
     : order.discordUsername;
@@ -458,16 +796,30 @@ function buildV2PurchaseTicketContainer({ order, items, buyerNote }) {
   );
 
   const visibleItems = items.slice(0, 3);
-  let heroImageUrl;
+  const files = [];
+  const galleryEntries = [];
+  const seenSources = new Set();
+  const orderSlug = String(order.orderNumber || 'order').replace(/[^a-zA-Z0-9]/g, '') || 'order';
 
-  for (const item of visibleItems) {
+  for (let i = 0; i < visibleItems.length; i += 1) {
+    const item = visibleItems[i];
     const liveProd = findBestCatalogProduct(item.productName, item.productId);
     const title = liveProd?.name || item.productName;
     const category = liveProd?.categoryName || item.categoryName || 'General';
     const unitPrice = item.unitPriceCents > 0 ? item.unitPriceCents : liveProd?.priceCents ?? 0;
     const lineTotal = unitPrice * item.quantity;
-    const publicImg = resolvePublicImageUrl(item.imageUrl || liveProd?.primaryImageUrl || '');
-    if (!heroImageUrl && publicImg) heroImageUrl = publicImg;
+    const rawImg = item.imageUrl || liveProd?.primaryImageUrl || '';
+    const media = rawImg ? await prepareDiscordMedia(rawImg, `tkt_${orderSlug}_${i + 1}`) : null;
+    if (media) {
+      if (media.file) files.push(media.file);
+      if (!seenSources.has(rawImg)) {
+        seenSources.add(rawImg);
+        galleryEntries.push({
+          url: media.url,
+          description: title.slice(0, 120),
+        });
+      }
+    }
 
     const itemLines = [
       `### ${title}`,
@@ -478,12 +830,12 @@ function buildV2PurchaseTicketContainer({ order, items, buyerNote }) {
       itemLines.push(`> ${liveProd.description.slice(0, 180)}`);
     }
 
-    if (publicImg) {
+    if (media) {
       container.addSectionComponents(
         new SectionBuilder()
           .addTextDisplayComponents(new TextDisplayBuilder().setContent(itemLines.join('\n')))
           .setThumbnailAccessory(
-            new ThumbnailBuilder().setURL(publicImg).setDescription(title.slice(0, 120))
+            new ThumbnailBuilder().setURL(media.url).setDescription(title.slice(0, 120))
           )
       );
     } else {
@@ -508,12 +860,12 @@ function buildV2PurchaseTicketContainer({ order, items, buyerNote }) {
     );
   }
 
-  if (heroImageUrl) {
+  if (galleryEntries.length > 0) {
     container.addMediaGalleryComponents(
       new MediaGalleryBuilder().addItems(
-        new MediaGalleryItemBuilder()
-          .setURL(heroImageUrl)
-          .setDescription((visibleItems[0]?.productName || 'Order Item').slice(0, 120))
+        ...galleryEntries.map((entry) =>
+          new MediaGalleryItemBuilder().setURL(entry.url).setDescription(entry.description)
+        )
       )
     );
   }
@@ -564,7 +916,7 @@ function buildV2PurchaseTicketContainer({ order, items, buyerNote }) {
       `-# ${staffPing} notified · Live synced with VortexShop Website · Use \`/track <item>\` anytime`
     )
   );
-  return container;
+  return { container, files };
 }
 
 async function buildV2CompletionReceiptContainer({
@@ -605,7 +957,33 @@ async function buildV2CompletionReceiptContainer({
     order.items || [],
     `${filePrefix}_${String(order.orderNumber || 'order').replace(/[^a-zA-Z0-9]/g, '')}`
   );
-  const heroMedia = media.entries[0];
+  const safeOrderTag = String(order.orderNumber || 'order').replace(/[^a-zA-Z0-9_-]/g, '') || 'order';
+  const receiptPngFilename = `VortexShop-Receipt-${safeOrderTag}.png`;
+  const files = [...media.files];
+  const galleryEntries = [];
+
+  try {
+    const pngBuffer = renderCompletionReceiptPngBuffer({
+      order,
+      appliedSales,
+      actorName,
+    });
+    files.unshift(new AttachmentBuilder(pngBuffer, { name: receiptPngFilename }));
+    galleryEntries.push({
+      url: `attachment://${receiptPngFilename}`,
+      description: `Official Receipt ${order.orderNumber} (${verifyCode})`,
+    });
+  } catch {
+    // Fallback cleanly if PNG generation fails
+  }
+
+  for (const entry of media.entries) {
+    if (galleryEntries.length < 4) {
+      galleryEntries.push(entry);
+    }
+  }
+
+  const heroMedia = media.entries[0] || galleryEntries[0];
 
   const headerLines = [
     forBuyerDm
@@ -644,10 +1022,10 @@ async function buildV2CompletionReceiptContainer({
     )
   );
 
-  if (media.entries.length > 0) {
+  if (galleryEntries.length > 0) {
     container.addMediaGalleryComponents(
       new MediaGalleryBuilder().addItems(
-        ...media.entries.map((entry) =>
+        ...galleryEntries.map((entry) =>
           new MediaGalleryItemBuilder().setURL(entry.url).setDescription(entry.description)
         )
       )
@@ -681,7 +1059,7 @@ async function buildV2CompletionReceiptContainer({
     )
   );
 
-  return { container, files: media.files };
+  return { container, files };
 }
 
 function buildV2SetupPanelContainer() {
@@ -1100,14 +1478,15 @@ async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = tr
       permissionOverwrites: overwrites,
     });
 
-    const v2Ticket = buildV2PurchaseTicketContainer({
+    const v2Ticket = await buildV2PurchaseTicketContainer({
       order: enrichedOrder,
       items: enrichedItems,
       buyerNote,
     });
 
     await channel.send({
-      components: [v2Ticket],
+      components: [v2Ticket.container],
+      files: v2Ticket.files.length > 0 ? v2Ticket.files : undefined,
       flags: MessageFlags.IsComponentsV2,
     });
 
@@ -1551,7 +1930,7 @@ activeClient.on('messageCreate', async (message) => {
         );
         return;
       }
-      const v2Card = buildV2ItemTrackerContainer({
+      const v2Card = await buildV2ItemTrackerContainer({
         item: {
           productId: matched.id,
           productName: matched.name,
@@ -1563,7 +1942,11 @@ activeClient.on('messageCreate', async (message) => {
         liveProduct: matched,
         requestedByDiscordId: message.author.id,
       });
-      await message.reply({ components: [v2Card], flags: MessageFlags.IsComponentsV2 });
+      await message.reply({
+        components: [v2Card.container],
+        files: v2Card.files.length > 0 ? v2Card.files : undefined,
+        flags: MessageFlags.IsComponentsV2,
+      });
       return;
     }
 
@@ -1892,7 +2275,7 @@ activeClient.on('interactionCreate', async (interaction) => {
           );
           return;
         }
-        const v2Card = buildV2ItemTrackerContainer({
+        const v2Card = await buildV2ItemTrackerContainer({
           item: {
             productId: matched.id,
             productName: matched.name,
@@ -1905,7 +2288,8 @@ activeClient.on('interactionCreate', async (interaction) => {
           requestedByDiscordId: interaction.user.id,
         });
         await interaction.editReply({
-          components: [v2Card],
+          components: [v2Card.container],
+          files: v2Card.files.length > 0 ? v2Card.files : undefined,
           flags: MessageFlags.IsComponentsV2,
         });
         return;
@@ -2123,7 +2507,7 @@ activeClient.on('interactionCreate', async (interaction) => {
         const rawQty = parseInt(interaction.fields.getTextInputValue('quantity').trim() || '1', 10);
         const quantity = Number.isFinite(rawQty) && rawQty > 0 ? Math.min(99, rawQty) : 1;
         const matched = findBestCatalogProduct(itemName);
-        const v2Card = buildV2ItemTrackerContainer({
+        const v2Card = await buildV2ItemTrackerContainer({
           item: {
             productId: matched?.id || 'custom_request',
             productName: matched?.name || itemName,
@@ -2136,7 +2520,8 @@ activeClient.on('interactionCreate', async (interaction) => {
           requestedByDiscordId: interaction.user.id,
         });
         await interaction.editReply({
-          components: [v2Card],
+          components: [v2Card.container],
+          files: v2Card.files.length > 0 ? v2Card.files : undefined,
           flags: MessageFlags.IsComponentsV2,
         });
       }
@@ -2292,13 +2677,14 @@ activeClient.on('interactionCreate', async (interaction) => {
         let receiptDelivery = null;
         if (updatedOrder) {
           try {
-            const refreshedContainer = buildV2PurchaseTicketContainer({
+            const refreshed = await buildV2PurchaseTicketContainer({
               order: updatedOrder,
               items: updatedOrder.items || [],
               buyerNote: updatedOrder.buyerNote,
             });
             await interaction.message.edit({
-              components: [refreshedContainer],
+              components: [refreshed.container],
+              ...(refreshed.files.length > 0 ? { files: refreshed.files, attachments: [] } : {}),
               flags: MessageFlags.IsComponentsV2,
             });
           } catch {

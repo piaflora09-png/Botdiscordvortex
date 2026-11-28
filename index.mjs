@@ -39,6 +39,7 @@ const BOT_TOKEN = sanitizeSecret(process.env.DISCORD_BOT_TOKEN || '');
 const GUILD_ID = (process.env.GUILD_ID || '').trim();
 const TICKET_CATEGORY_ID = (process.env.TICKET_CATEGORY_ID || '').trim();
 const ORDER_NOTIFICATION_CHANNEL_ID = (process.env.ORDER_NOTIFICATION_CHANNEL_ID || '').trim();
+const RECEIPT_CHANNEL_ID = (process.env.RECEIPT_CHANNEL_ID || '').trim();
 const STAFF_ROLE_ID = (process.env.STAFF_ROLE_ID || '').trim();
 const SUPPORT_CHANNEL_ID = (process.env.SUPPORT_CHANNEL_ID || '').trim();
 const WEBSITE_URL = (process.env.WEBSITE_URL || '').trim().replace(/\/$/, '');
@@ -85,7 +86,9 @@ function loadLocalState() {
     if (raw.notify && typeof raw.notify === 'object') {
       state.notify = {
         enabled: Boolean(raw.notify.enabled),
-        channelId: String(raw.notify.channelId || ORDER_NOTIFICATION_CHANNEL_ID || SUPPORT_CHANNEL_ID || ''),
+        channelId: String(
+          raw.notify.channelId || ORDER_NOTIFICATION_CHANNEL_ID || SUPPORT_CHANNEL_ID || ''
+        ),
         hasBaseline: Boolean(raw.notify.hasBaseline),
         productStockMap:
           raw.notify.productStockMap && typeof raw.notify.productStockMap === 'object'
@@ -312,6 +315,154 @@ function formatStockText(liveProduct) {
 }
 
 // ============================================================================
+// TICKET CLOSE RECEIPT + ORDER NOTIFICATION CHANNEL IMAGE EXTRACTOR
+// ============================================================================
+async function extractImageFromChannelMessages(channel) {
+  if (!channel || !channel.messages) return undefined;
+  try {
+    const messages = await channel.messages.fetch({ limit: 35 });
+    const sorted = Array.from(messages.values()).sort(
+      (a, b) => Number(b.createdTimestamp || 0) - Number(a.createdTimestamp || 0)
+    );
+
+    for (const msg of sorted) {
+      if (msg.attachments && msg.attachments.size > 0) {
+        for (const att of msg.attachments.values()) {
+          const ct = String(att.contentType || '').toLowerCase();
+          const url = resolvePublicImageUrl(att.url || att.proxyURL || '');
+          if (url && (ct.startsWith('image/') || /\.(png|jpe?g|webp|gif)(\?|$)/i.test(url))) {
+            return url;
+          }
+        }
+      }
+
+      if (msg.embeds && msg.embeds.length > 0) {
+        for (const emb of msg.embeds) {
+          const embImg = resolvePublicImageUrl(emb.image?.url || emb.thumbnail?.url || '');
+          if (embImg) return embImg;
+        }
+      }
+
+      const rawUrlMatch = String(msg.content || '').match(
+        /https?:\/\/[^\s<>()]+?\.(?:png|jpe?g|webp|gif)(?:\?[^\s<>()]*)?/i
+      );
+      if (rawUrlMatch) {
+        const directUrl = resolvePublicImageUrl(rawUrlMatch[0]);
+        if (directUrl) return directUrl;
+      }
+    }
+  } catch (err) {
+    console.warn('[VortexBot] Could not scan channel for image:', err.message);
+  }
+  return undefined;
+}
+
+function buildTicketCloseReceiptContainer({ channel, order, closedByUser, pictureUrl }) {
+  const container = new ContainerBuilder().setAccentColor(0x10b981);
+  const ticketRef = order?.orderNumber || channel?.name || 'Ticket';
+  const buyerLabel = order?.discordId
+    ? `<@${order.discordId}> (${order.discordUsername || 'Buyer'})`
+    : order?.discordUsername || 'Support Ticket';
+  const closedByLabel = closedByUser ? `<@${closedByUser.id}> (${closedByUser.username})` : 'Staff';
+  const closedAtText = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+
+  const lines = [
+    `# VortexShop · Ticket Receipt \`${ticketRef}\``,
+    `**Channel:** \`#${channel?.name || 'closed-ticket'}\`  ·  **Closed By:** ${closedByLabel}`,
+    `**Customer:** ${buyerLabel}  ·  **Closed At:** \`${closedAtText}\``,
+  ];
+
+  if (order && Array.isArray(order.items) && order.items.length > 0) {
+    const itemsSummary = order.items
+      .map(
+        (i) =>
+          `• **${i.productName}** (${i.categoryName || 'General'}) × \`${i.quantity}\` — ${
+            i.unitPriceCents > 0 ? formatCents(i.unitPriceCents * i.quantity) : 'Pending Quote'
+          }`
+      )
+      .join('\n');
+    lines.push(
+      `**Status:** \`${order.status || 'CLOSED'}\`  ·  **Total:** ${
+        order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Pending Quote'
+      }`
+    );
+    lines.push(`**Items:**\n${itemsSummary}`);
+  } else {
+    lines.push('**Status:** `CLOSED`  ·  **Type:** Support / General Ticket');
+  }
+
+  lines.push(
+    pictureUrl
+      ? '-# Attached image sourced from order notification / ticket channel'
+      : '-# No image found in order notification or ticket channel'
+  );
+
+  container.addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')));
+
+  if (pictureUrl) {
+    container.addSeparatorComponents(
+      new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
+    );
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(
+        new MediaGalleryItemBuilder()
+          .setURL(pictureUrl)
+          .setDescription(`Receipt image for #${channel?.name || 'ticket'}`.slice(0, 120))
+      )
+    );
+  }
+
+  return container;
+}
+
+async function sendTicketCloseReceipt({ channel, closedByUser, fallbackGuild = null }) {
+  if (!channel) return;
+  const guild = await getTargetGuild(fallbackGuild || channel.guild);
+  const targetChannelId =
+    ORDER_NOTIFICATION_CHANNEL_ID ||
+    RECEIPT_CHANNEL_ID ||
+    state.notify.channelId ||
+    SUPPORT_CHANNEL_ID ||
+    '';
+
+  if (!targetChannelId) return;
+
+  const receiptChannel =
+    (guild && (await guild.channels.fetch(targetChannelId).catch(() => null))) ||
+    (await client.channels.fetch(targetChannelId).catch(() => null));
+
+  if (!receiptChannel || !receiptChannel.isTextBased()) return;
+
+  const order = Object.values(state.orders).find((o) => o.discordChannelId === channel.id) || null;
+
+  const notifChannel =
+    ORDER_NOTIFICATION_CHANNEL_ID &&
+    ((guild && (await guild.channels.fetch(ORDER_NOTIFICATION_CHANNEL_ID).catch(() => null))) ||
+      (await client.channels.fetch(ORDER_NOTIFICATION_CHANNEL_ID).catch(() => null)));
+
+  const notifChannelPicture = await extractImageFromChannelMessages(notifChannel);
+  const ticketChannelPicture = await extractImageFromChannelMessages(channel);
+  const fallbackOrderPicture = resolvePublicImageUrl(order?.items?.[0]?.imageUrl || '');
+  const pictureUrl = notifChannelPicture || ticketChannelPicture || fallbackOrderPicture;
+
+  const receiptContainer = buildTicketCloseReceiptContainer({
+    channel,
+    order,
+    closedByUser,
+    pictureUrl,
+  });
+
+  await receiptChannel
+    .send({
+      components: [receiptContainer],
+      flags: MessageFlags.IsComponentsV2,
+    })
+    .catch((err) => {
+      console.warn('[VortexBot] Failed to send ticket close receipt:', err.message);
+    });
+}
+
+// ============================================================================
 // AUTO-NOTIFY STOCK ADDED & STUFF SOLD ENGINE
 // ============================================================================
 function buildStockAddedNotifyContainer(product, addedQty, newStock) {
@@ -480,7 +631,6 @@ async function processStockAndSalesAutoNotify(productsList, ordersList) {
     nextSoldOrderMap[ord.orderNumber] = String(ord.status || '').toUpperCase();
   }
 
-  // First sync sets baseline without spamming old items/orders
   if (!state.notify.hasBaseline) {
     state.notify.productStockMap = nextProductStockMap;
     state.notify.soldOrderMap = nextSoldOrderMap;
@@ -489,7 +639,6 @@ async function processStockAndSalesAutoNotify(productsList, ordersList) {
     return;
   }
 
-  // Detect Stock Added & Stock Decreased (Stuff Sold via stock)
   const stockDecreasedByProductId = new Map();
   for (const p of productsList) {
     if (!p || !p.id || p.status === 'unavailable') continue;
@@ -510,15 +659,12 @@ async function processStockAndSalesAutoNotify(productsList, ordersList) {
     }
   }
 
-  // Detect newly completed/paid orders for Stuff Sold alerts
-  const notifiedOrderNumbers = new Set();
   for (const ord of ordersList) {
     if (!ord || !ord.orderNumber) continue;
     const currStatus = String(ord.status || '').toUpperCase();
     const prevStatus = String(state.notify.soldOrderMap[ord.orderNumber] || '').toUpperCase();
 
     if (completedLike.has(currStatus) && !completedLike.has(prevStatus)) {
-      notifiedOrderNumbers.add(ord.orderNumber);
       const items = Array.isArray(ord.items) ? ord.items : [];
       const firstItem = items[0] || {};
       const totalSoldQty = items.reduce((sum, i) => sum + Number(i.quantity || 1), 0) || 1;
@@ -543,7 +689,6 @@ async function processStockAndSalesAutoNotify(productsList, ordersList) {
     }
   }
 
-  // Send Stuff Sold alerts from direct stock reductions when not already covered by a new order
   for (const [pid, soldQty] of stockDecreasedByProductId.entries()) {
     const p = productsList.find((item) => String(item.id) === pid);
     if (!p) continue;
@@ -1076,7 +1221,7 @@ function getSlashCommandsJson() {
       .setDescription('Display all available VortexShop Bot commands'),
     new SlashCommandBuilder()
       .setName('close')
-      .setDescription('Close the current VortexShop ticket channel'),
+      .setDescription('Close the current VortexShop ticket channel and send receipt with image'),
     new SlashCommandBuilder()
       .setName('addstaff')
       .setDescription('Add an authorized staff member to this ticket (Staff only)')
@@ -1499,7 +1644,7 @@ function bindClientListeners(activeClient) {
                 `• \`${COMMAND_PREFIX}track <item>\` — Track an item in stock (declines if no available stock)`,
                 `• \`${COMMAND_PREFIX}stock [query]\` — Browse live inventory with instant Buy buttons`,
                 `• \`${COMMAND_PREFIX}order <order_id>\` — Inspect order status & items`,
-                `• \`${COMMAND_PREFIX}close\` — Close the active ticket channel`,
+                `• \`${COMMAND_PREFIX}close\` — Close ticket & send receipt with image`,
                 `• \`${COMMAND_PREFIX}setup\` *(Staff)* — Deploy the Components V2 ticket & storefront panel`,
                 `• \`${COMMAND_PREFIX}setup-notify\` *(Staff)* — Open Auto-Notify Dashboard (Stock Added & Stuff Sold)`,
                 `• \`${COMMAND_PREFIX}addstaff @user\` / \`${COMMAND_PREFIX}remove @user\` *(Staff)* — Manage ticket members`,
@@ -1660,7 +1805,12 @@ function bindClientListeners(activeClient) {
             note: `Closed via ${COMMAND_PREFIX}close command`,
           }).catch(() => {});
         }
-        await message.reply('Closing ticket channel in 3 seconds...');
+        await sendTicketCloseReceipt({
+          channel: ch,
+          closedByUser: message.author,
+          fallbackGuild: message.guild,
+        });
+        await message.reply('Receipt sent with image. Closing ticket in 3 seconds...');
         setTimeout(() => ch.delete('Ticket closed via $close').catch(() => {}), 3000);
         return;
       }
@@ -1847,7 +1997,7 @@ function bindClientListeners(activeClient) {
                   '• `/track <item>` — Track an item in stock (declines if no available stock)',
                   '• `/stock [query]` — Browse live inventory with instant Buy buttons',
                   '• `/order <order_id>` — Inspect order status & items',
-                  '• `/close` — Close the active ticket channel',
+                  '• `/close` — Close ticket & send receipt with image',
                   '• `/setup` *(Staff)* — Deploy the Components V2 ticket & storefront panel',
                   '• `/addstaff` / `/remove` *(Staff)* — Manage ticket participants',
                   '• `/status` *(Staff)* — View bot gateway & catalog sync telemetry',
@@ -1979,7 +2129,12 @@ function bindClientListeners(activeClient) {
               note: 'Closed via /close command',
             }).catch(() => {});
           }
-          await interaction.editReply('Closing ticket channel in 3 seconds...');
+          await sendTicketCloseReceipt({
+            channel: ch,
+            closedByUser: interaction.user,
+            fallbackGuild: interaction.guild,
+          });
+          await interaction.editReply('Receipt sent with image. Closing ticket in 3 seconds...');
           setTimeout(() => ch.delete('Ticket closed via /close').catch(() => {}), 3000);
           return;
         }
@@ -2364,8 +2519,15 @@ function bindClientListeners(activeClient) {
               actor: `Discord:${interaction.user.username}`,
               note: 'Closed via Discord ticket button',
             }).catch(() => {});
-            await interaction.editReply('Closing ticket channel in 3 seconds...');
             const ch = interaction.channel;
+            if (ch) {
+              await sendTicketCloseReceipt({
+                channel: ch,
+                closedByUser: interaction.user,
+                fallbackGuild: interaction.guild,
+              });
+            }
+            await interaction.editReply('Receipt sent with image. Closing ticket in 3 seconds...');
             if (ch) {
               await ch.send('Ticket closed by staff. Archiving channel in 3 seconds...').catch(() => {});
               setTimeout(() => ch.delete('Ticket closed by staff').catch(() => {}), 3000);
@@ -2450,6 +2612,7 @@ if (HEALTH_PORT > 0) {
           syncedItems: state.products.length,
           autoNotifyEnabled: state.notify.enabled,
           autoNotifyChannelId: state.notify.channelId || null,
+          orderNotificationChannelId: ORDER_NOTIFICATION_CHANNEL_ID || null,
           websiteBridgeConfigured: Boolean(WEBSITE_URL && VORTEX_BRIDGE_SECRET),
           uptimeSeconds: Math.floor(process.uptime()),
         })

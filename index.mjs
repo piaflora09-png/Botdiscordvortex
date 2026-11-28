@@ -189,7 +189,7 @@ function findCatalogMatches(query = '') {
 function findBestCatalogProduct(query = '', productId = '') {
   const active = state.products.filter((p) => p.status !== 'unavailable');
   if (productId && productId !== 'custom_request') {
-    const byId = active.find((p) => p.id === productId);
+    const byId = active.find((p) => String(p.id) === String(productId));
     if (byId) return byId;
   }
   if (!query) return undefined;
@@ -434,8 +434,8 @@ function buildV2SetupPanelContainer() {
   container.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(
       [
-        '# VortexShop — Holiday Purchase & Ticket Vault',
-        'Merry Christmas! Pick any item below or type an item name to open a private order ticket with **live price, stock & image auto-tracking**.',
+        '# VortexShop — Purchase & Ticket Vault',
+        'Pick any item below or type an item name to open a private order ticket with **live price, stock & image auto-tracking**.',
       ].join('\n')
     )
   );
@@ -445,7 +445,7 @@ function buildV2SetupPanelContainer() {
   );
 
   const guideText = [
-    '### How to Buy Stuff',
+    '### How to Buy',
     '1. Choose an item from the **Quick-Buy Menu** below, **or** click **Buy / Type Item Name**.',
     '2. VortexShop Bot opens a private ticket channel and sends the **Item Name, Category, Price, Stock & Image** automatically.',
     '3. Staff confirm payment and deliver right inside your ticket — synced live with the website.',
@@ -726,13 +726,76 @@ function isStaffInteraction(interaction) {
   return isStaffMember(interaction.member);
 }
 
-async function getTargetGuild() {
+async function getTargetGuild(fallbackGuild = null) {
   if (GUILD_ID) {
     const cached = client.guilds.cache.get(GUILD_ID);
     if (cached) return cached;
-    return await client.guilds.fetch(GUILD_ID).catch(() => null);
+    const fetched = await client.guilds.fetch(GUILD_ID).catch(() => null);
+    if (fetched) return fetched;
   }
-  return client.guilds.cache.first() || null;
+  return fallbackGuild || client.guilds.cache.first() || null;
+}
+
+function buildTicketOverwrites(guild, discordUserId) {
+  const overwrites = [
+    { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+  ];
+  if (client.user?.id) {
+    overwrites.push({
+      id: client.user.id,
+      allow: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.ReadMessageHistory,
+        PermissionFlagsBits.ManageChannels,
+      ],
+    });
+  }
+  if (/^\d{15,22}$/.test(String(discordUserId || ''))) {
+    overwrites.push({
+      id: discordUserId,
+      allow: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.ReadMessageHistory,
+      ],
+    });
+  }
+  if (/^\d{15,22}$/.test(STAFF_ROLE_ID) && guild.roles.cache.has(STAFF_ROLE_ID)) {
+    overwrites.push({
+      id: STAFF_ROLE_ID,
+      allow: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.ReadMessageHistory,
+        PermissionFlagsBits.ManageMessages,
+      ],
+    });
+  }
+  return overwrites;
+}
+
+async function createGuildTicketChannel(guild, options) {
+  const parentId =
+    /^\d{15,22}$/.test(TICKET_CATEGORY_ID) && guild.channels.cache.has(TICKET_CATEGORY_ID)
+      ? TICKET_CATEGORY_ID
+      : undefined;
+
+  try {
+    return await guild.channels.create({
+      ...options,
+      parent: parentId,
+    });
+  } catch (err) {
+    if (parentId) {
+      console.warn('[VortexBot] Failed with TICKET_CATEGORY_ID, retrying without parent category:', err.message);
+      return await guild.channels.create({
+        ...options,
+        parent: undefined,
+      });
+    }
+    throw err;
+  }
 }
 
 function createOrderFromDiscordItem({ discordId, discordUsername, itemName, productId, quantity }) {
@@ -772,7 +835,7 @@ function createOrderFromDiscordItem({ discordId, discordUsername, itemName, prod
   };
 }
 
-async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = true) {
+async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = true, fallbackGuild = null) {
   const enrichedItems = (order.items || []).map((item) => {
     const matched = findBestCatalogProduct(item.productName, item.productId);
     if (!matched) return item;
@@ -802,42 +865,17 @@ async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = tr
   state.dispatchedOrderNumbers.add(enrichedOrder.orderNumber);
   saveLocalState();
 
-  const guild = await getTargetGuild();
+  const guild = await getTargetGuild(fallbackGuild);
   if (!guild) {
     return { ticketStatus: 'FAILED', note: 'Target Discord guild not found. Check GUILD_ID in .env.' };
   }
 
   try {
-    const overwrites = [
-      { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-    ];
-    if (/^\d{15,22}$/.test(String(enrichedOrder.discordId || ''))) {
-      overwrites.push({
-        id: enrichedOrder.discordId,
-        allow: [
-          PermissionFlagsBits.ViewChannel,
-          PermissionFlagsBits.SendMessages,
-          PermissionFlagsBits.ReadMessageHistory,
-        ],
-      });
-    }
-    if (STAFF_ROLE_ID) {
-      overwrites.push({
-        id: STAFF_ROLE_ID,
-        allow: [
-          PermissionFlagsBits.ViewChannel,
-          PermissionFlagsBits.SendMessages,
-          PermissionFlagsBits.ReadMessageHistory,
-          PermissionFlagsBits.ManageMessages,
-        ],
-      });
-    }
-
+    const overwrites = buildTicketOverwrites(guild, enrichedOrder.discordId);
     const channelSlug = enrichedOrder.orderNumber.replace('#', '').toLowerCase();
-    const channel = await guild.channels.create({
+    const channel = await createGuildTicketChannel(guild, {
       name: `ticket-${channelSlug}`,
       type: ChannelType.GuildText,
-      parent: TICKET_CATEGORY_ID || undefined,
       topic: `VortexShop Order ${enrichedOrder.orderNumber} | Item: ${enrichedItems[0]?.productName || 'Order'} | Customer: ${enrichedOrder.discordUsername}`,
       permissionOverwrites: overwrites,
     });
@@ -923,6 +961,7 @@ async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = tr
       note: 'Private Discord purchase ticket created.',
     };
   } catch (err) {
+    console.error('[VortexBot] createPurchaseTicket error:', err);
     return {
       ticketStatus: 'FAILED',
       note: err instanceof Error ? err.message : 'Ticket channel creation failed.',
@@ -930,38 +969,16 @@ async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = tr
   }
 }
 
-async function createSupportTicketChannel(discordUserId, username) {
-  const guild = await getTargetGuild();
+async function createSupportTicketChannel(discordUserId, username, fallbackGuild = null) {
+  const guild = await getTargetGuild(fallbackGuild);
   if (!guild) return null;
 
   const cleanName = username.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12) || 'customer';
-  const overwrites = [
-    { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-    {
-      id: discordUserId,
-      allow: [
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.ReadMessageHistory,
-      ],
-    },
-  ];
-  if (STAFF_ROLE_ID) {
-    overwrites.push({
-      id: STAFF_ROLE_ID,
-      allow: [
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.ReadMessageHistory,
-        PermissionFlagsBits.ManageMessages,
-      ],
-    });
-  }
+  const overwrites = buildTicketOverwrites(guild, discordUserId);
 
-  const channel = await guild.channels.create({
+  const channel = await createGuildTicketChannel(guild, {
     name: `ticket-support-${cleanName}`,
     type: ChannelType.GuildText,
-    parent: TICKET_CATEGORY_ID || undefined,
     permissionOverwrites: overwrites,
   });
 
@@ -1134,9 +1151,13 @@ function bindClientListeners(activeClient) {
 
       if (cmd === 'ticket') {
         if (!restArgs) {
-          const ch = await createSupportTicketChannel(message.author.id, message.author.username);
+          const ch = await createSupportTicketChannel(
+            message.author.id,
+            message.author.username,
+            message.guild
+          );
           if (!ch) {
-            await message.reply('Ticket creation unavailable. Check GUILD_ID & TICKET_CATEGORY_ID.');
+            await message.reply('Ticket creation unavailable. Check GUILD_ID & bot permissions.');
             return;
           }
           await message.reply(
@@ -1150,7 +1171,7 @@ function bindClientListeners(activeClient) {
           itemName: restArgs,
           quantity: 1,
         });
-        const result = await createPurchaseTicket(order, undefined, true);
+        const result = await createPurchaseTicket(order, undefined, true, message.guild);
         if (!result.channelId) {
           await message.reply(`Unable to create ticket channel: ${result.note}`);
           return;
@@ -1239,7 +1260,7 @@ function bindClientListeners(activeClient) {
       }
 
       if (cmd === 'status') {
-        const guild = await getTargetGuild();
+        const guild = await getTargetGuild(message.guild);
         const activeTickets = Object.values(state.orders).filter((o) => o.ticketStatus === 'OPEN').length;
         const container = new ContainerBuilder()
           .setAccentColor(0x10b981)
@@ -1325,6 +1346,8 @@ function bindClientListeners(activeClient) {
           interaction.isChatInputCommand() ? interaction.commandName : interaction.customId || 'unknown'
         }`
       );
+
+      // 1. Autocomplete
       if (interaction.isAutocomplete()) {
         const focused = interaction.options.getFocused(true);
         if (focused.name !== 'item') {
@@ -1345,6 +1368,7 @@ function bindClientListeners(activeClient) {
         return;
       }
 
+      // 2. Slash Commands
       if (interaction.isChatInputCommand()) {
         const cmd = interaction.commandName;
 
@@ -1363,7 +1387,7 @@ function bindClientListeners(activeClient) {
             itemName: itemArg,
             quantity: qtyArg,
           });
-          const result = await createPurchaseTicket(order, noteArg || undefined, true);
+          const result = await createPurchaseTicket(order, noteArg || undefined, true, interaction.guild);
           if (!result.channelId) {
             await interaction.editReply(`Unable to create ticket channel: ${result.note}`);
             return;
@@ -1375,7 +1399,6 @@ function bindClientListeners(activeClient) {
         }
 
         if (cmd === 'help') {
-          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           const container = new ContainerBuilder()
             .setAccentColor(0x7c3aed)
             .addTextDisplayComponents(
@@ -1393,33 +1416,32 @@ function bindClientListeners(activeClient) {
                 ].join('\n')
               )
             );
-          await interaction.editReply({
+          await interaction.reply({
             components: [container],
-            flags: MessageFlags.IsComponentsV2,
+            flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2,
           });
           return;
         }
 
         if (cmd === 'stock') {
-          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           const query = (interaction.options.getString('query') || '').trim();
           const container = buildV2StockPreviewContainer(query);
-          await interaction.editReply({
+          await interaction.reply({
             components: [container],
-            flags: MessageFlags.IsComponentsV2,
+            flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2,
           });
           return;
         }
 
         if (cmd === 'track') {
-          await interaction.deferReply();
           const itemQuery = interaction.options.getString('item', true).trim();
           const quantity = interaction.options.getInteger('quantity') ?? 1;
           const matched = findBestCatalogProduct(itemQuery);
           if (!matched) {
-            await interaction.editReply(
-              `No active catalog item matched "${itemQuery}". Run \`/ticket\` to open a custom item request.`
-            );
+            await interaction.reply({
+              content: `No active catalog item matched "${itemQuery}". Run \`/ticket\` to open a custom item request.`,
+              flags: MessageFlags.Ephemeral,
+            });
             return;
           }
           const v2Card = buildV2ItemTrackerContainer({
@@ -1434,7 +1456,7 @@ function bindClientListeners(activeClient) {
             liveProduct: matched,
             requestedByDiscordId: interaction.user.id,
           });
-          await interaction.editReply({
+          await interaction.reply({
             components: [v2Card],
             flags: MessageFlags.IsComponentsV2,
           });
@@ -1442,7 +1464,6 @@ function bindClientListeners(activeClient) {
         }
 
         if (cmd === 'order') {
-          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           const rawId = interaction.options.getString('order_id', true).trim().toUpperCase();
           const normalized = rawId.startsWith('#') ? rawId : `#${rawId}`;
           const order =
@@ -1453,11 +1474,17 @@ function bindClientListeners(activeClient) {
                 o.id === rawId
             ) || null;
           if (!order) {
-            await interaction.editReply(`Order \`${normalized}\` was not found.`);
+            await interaction.reply({
+              content: `Order \`${normalized}\` was not found.`,
+              flags: MessageFlags.Ephemeral,
+            });
             return;
           }
           if (!isStaffInteraction(interaction) && order.discordId !== interaction.user.id) {
-            await interaction.editReply('You can only view your own VortexShop orders.');
+            await interaction.reply({
+              content: 'You can only view your own VortexShop orders.',
+              flags: MessageFlags.Ephemeral,
+            });
             return;
           }
           const container = new ContainerBuilder()
@@ -1481,9 +1508,9 @@ function bindClientListeners(activeClient) {
                 ].join('\n')
               )
             );
-          await interaction.editReply({
+          await interaction.reply({
             components: [container],
-            flags: MessageFlags.IsComponentsV2,
+            flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2,
           });
           return;
         }
@@ -1511,6 +1538,7 @@ function bindClientListeners(activeClient) {
           return;
         }
 
+        // Staff commands
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
         if (!isStaffInteraction(interaction)) {
@@ -1519,24 +1547,16 @@ function bindClientListeners(activeClient) {
         }
 
         if (cmd === 'status') {
-          const guild = await getTargetGuild();
+          const guild = await getTargetGuild(interaction.guild);
           const activeTickets = Object.values(state.orders).filter((o) => o.ticketStatus === 'OPEN').length;
-          const container = new ContainerBuilder()
-            .setAccentColor(0x10b981)
-            .addTextDisplayComponents(
-              new TextDisplayBuilder().setContent(
-                [
-                  '## VortexShop Self-Hosted Bot Telemetry',
-                  `**Status:** \`ONLINE\` · **Guild:** ${guild?.name || 'Unlinked'}`,
-                  `**Active Tickets:** \`${activeTickets}\` · **Synced Items:** \`${state.products.length}\``,
-                  `**Website Bridge:** ${WEBSITE_URL ? `\`${WEBSITE_URL}\`` : '`Local Offline Mode`'}`,
-                ].join('\n')
-              )
-            );
-          await interaction.editReply({
-            components: [container],
-            flags: MessageFlags.IsComponentsV2,
-          });
+          await interaction.editReply(
+            [
+              '## VortexShop Self-Hosted Bot Telemetry',
+              `**Status:** \`ONLINE\` · **Guild:** ${guild?.name || 'Unlinked'}`,
+              `**Active Tickets:** \`${activeTickets}\` · **Synced Items:** \`${state.products.length}\``,
+              `**Website Bridge:** ${WEBSITE_URL ? `\`${WEBSITE_URL}\`` : '`Local Offline Mode`'}`,
+            ].join('\n')
+          );
           return;
         }
 
@@ -1590,9 +1610,11 @@ function bindClientListeners(activeClient) {
         return;
       }
 
+      // 3. Dropdown Select Menu (Quick-Buy Item)
       if (interaction.isStringSelectMenu()) {
         if (interaction.customId !== 'vs_select:QUICK_BUY') return;
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
         const prod = findBestCatalogProduct('', interaction.values[0]);
         if (!prod) {
           await interaction.editReply('That item is no longer available in the catalog.');
@@ -1605,7 +1627,7 @@ function bindClientListeners(activeClient) {
           productId: prod.id,
           quantity: 1,
         });
-        const result = await createPurchaseTicket(order, undefined, true);
+        const result = await createPurchaseTicket(order, undefined, true, interaction.guild);
         if (result.channelId) {
           await interaction.editReply(
             `Ticket **${order.orderNumber}** opened for **${prod.name}** (${formatCents(
@@ -1618,6 +1640,7 @@ function bindClientListeners(activeClient) {
         return;
       }
 
+      // 4. Modal Submissions
       if (interaction.isModalSubmit()) {
         if (interaction.customId === 'vs_modal:OPEN_ITEM_TICKET') {
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -1635,7 +1658,7 @@ function bindClientListeners(activeClient) {
             itemName,
             quantity,
           });
-          const result = await createPurchaseTicket(order, notes || undefined, true);
+          const result = await createPurchaseTicket(order, notes || undefined, true, interaction.guild);
           if (result.channelId) {
             await interaction.editReply(
               `Ticket **${order.orderNumber}** opened for **${order.items[0].productName}**: <#${result.channelId}>`
@@ -1647,7 +1670,6 @@ function bindClientListeners(activeClient) {
         }
 
         if (interaction.customId.startsWith('vs_modal:TRACK_ITEM:')) {
-          await interaction.deferReply();
           const itemName = interaction.fields.getTextInputValue('item_name').trim();
           const rawQty = parseInt(interaction.fields.getTextInputValue('quantity').trim() || '1', 10);
           const quantity = Number.isFinite(rawQty) && rawQty > 0 ? Math.min(99, rawQty) : 1;
@@ -1664,7 +1686,7 @@ function bindClientListeners(activeClient) {
             liveProduct: matched,
             requestedByDiscordId: interaction.user.id,
           });
-          await interaction.editReply({
+          await interaction.reply({
             components: [v2Card],
             flags: MessageFlags.IsComponentsV2,
           });
@@ -1672,6 +1694,7 @@ function bindClientListeners(activeClient) {
         return;
       }
 
+      // 5. Button Clicks
       if (interaction.isButton()) {
         const id = interaction.customId;
 
@@ -1692,11 +1715,10 @@ function bindClientListeners(activeClient) {
         }
 
         if (id === 'vs_support:STOCK_PREVIEW') {
-          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           const container = buildV2StockPreviewContainer('');
-          await interaction.editReply({
+          await interaction.reply({
             components: [container],
-            flags: MessageFlags.IsComponentsV2,
+            flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2,
           });
           return;
         }
@@ -1716,7 +1738,7 @@ function bindClientListeners(activeClient) {
             productId: prod.id,
             quantity: 1,
           });
-          const result = await createPurchaseTicket(order, undefined, true);
+          const result = await createPurchaseTicket(order, undefined, true, interaction.guild);
           if (result.channelId) {
             await interaction.editReply(
               `Ticket **${order.orderNumber}** opened for **${prod.name}**: <#${result.channelId}>`
@@ -1731,11 +1753,12 @@ function bindClientListeners(activeClient) {
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           const ch = await createSupportTicketChannel(
             interaction.user.id,
-            interaction.user.username
+            interaction.user.username,
+            interaction.guild
           );
           if (!ch) {
             await interaction.editReply(
-              'Ticket creation unavailable. Check GUILD_ID & TICKET_CATEGORY_ID in .env.'
+              'Ticket creation unavailable. Check GUILD_ID & bot permissions in your server.'
             );
             return;
           }
@@ -1833,7 +1856,7 @@ function bindClientListeners(activeClient) {
   });
 }
 
-// Render.com Web Service Health Check Server (binds immediately when PORT is provided)
+// Render.com Web Service Health Check Server
 const HEALTH_PORT = process.env.PORT ? Number(process.env.PORT) : 0;
 if (HEALTH_PORT > 0) {
   const healthServer = http.createServer((req, res) => {
@@ -1886,7 +1909,7 @@ async function startBot(withMessageContent = true) {
     const msg = err instanceof Error ? err.message : String(err);
     if (withMessageContent && /disallowed intents/i.test(msg)) {
       console.warn(
-        `[VortexBot] Message Content Intent is disabled in Discord Developer Portal -> Bot. Retrying without prefix (${COMMAND_PREFIX}) listener. Enable "Message Content Intent" to use ${COMMAND_PREFIX} commands!`
+        `[VortexBot] Message Content Intent is disabled in Discord Developer Portal -> Bot. Retrying without prefix (${COMMAND_PREFIX}) listener.`
       );
       await client.destroy().catch(() => {});
       return startBot(false);

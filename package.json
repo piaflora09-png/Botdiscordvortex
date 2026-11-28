@@ -1,8 +1,12 @@
 {
   "name": "vortexshop-discord-bot",
   "version": "1.0.0",
+  "description": "Standalone self-hosted VortexShop Discord Bot with Components V2 tickets and live website sync.",
   "main": "index.mjs",
   "type": "module",
+  "engines": {
+    "node": ">=18.18.0"
+  },
   "scripts": {
     "start": "node index.mjs"
   },

@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="en" class="scroll-smooth">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Modern Web Project Boilerplate</title>
+    
+    <!-- Google Fonts: Inter -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Tailwind Configuration -->
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    },
+                    colors: {
+                        brand: {
+                            50: '#eef2ff',
+                            100: '#e0e7ff',
+                            500: '#6366f1',
+                            600: '#4f46e5',
+                            700: '#4338ca',
+                            900: '#312e81',
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+</head>
+<body class="bg-slate-50 text-slate-800 dark:bg-slate-950 dark:text-slate-100 font-sans antialiased transition-colors duration-300 selection:bg-brand-500 selection:text-white flex flex-col min-h-screen">
+
+    <!-- ================= NAVIGATION BAR ================= -->
+    <header class="sticky top-0 z-40 w-full backdrop-blur-md bg-white/80 dark:bg-slate-900/80 border-b border-slate-200 dark:border-slate-800 transition-colors duration-300">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-16">
+                
+                <!-- Brand Logo -->
+                <div class="flex-shrink-0 flex items-center gap-2">
+                    <a href="#" class="flex items-center gap-2.5 group">
+                        <div class="w-9 h-9 rounded-xl bg-brand-600 text-white flex items-center justify-center font-bold text-lg shadow-sm group-hover:bg-brand-500 transition-colors">
+                            B
+                        </div>
+                        <span class="font-bold text-xl tracking-tight text-slate-900 dark:text-white">
+                            Boilerplate<span class="text-brand-600 dark:text-brand-500">.io</span>
+                        </span>
+                    </a>
+                </div>
+
+                <!-- Desktop Navigation Links -->
+                <nav class="hidden md:flex items-center space-x-8">
+                    <a href="#features" class="text-sm font-medium text-slate-600 hover:text-brand-600 dark:text-slate-300 dark:hover:text-brand-400 transition-colors">Features</a>
+                    <a href="#interactive" class="text-sm font-medium text-slate-600 hover:text-brand-600 dark:text-slate-300 dark:hover:text-brand-400 transition-colors">Components</a>
+                    <a href="#contact" class="text-sm font-medium text-slate-600 hover:text-brand-600 dark:text-slate-300 dark:hover:text-brand-400 transition-colors">Contact</a>
+                </nav>
+
+                <!-- Right Actions: Theme Toggle & Mobile Menu Button -->
+                <div class="flex items-center gap-3">
+                    <!-- Dark/Light Theme Toggle -->
+                    <button id="theme-toggle" type="button" aria-label="Toggle Dark Mode" class="p-2.5 rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-white dark:hover:bg-slate-800 transition-colors focus:outline-none focus:ring-2 focus:ring-brand-500">
+                        <!-- Sun Icon (shown in dark mode) -->
+                        <svg id="theme-toggle-light-icon" class="hidden w-5 h-5" fill="currentColor" viewBox="0 0 20 20">
+                            <path d="M10 2a1 1 0 011 1v1a1 1 0 11-2 0V3a1 1 0 011-1zm4 8a4 4 0 11-8 0 4 4 0 018 0zm-.464 4.95l.707.707a1 1 0 001.414-1.414l-.707-.707a1 1 0 00-1.414 1.414zm2.12-10.607a1 1 0 010 1.414l-.706.707a1 1 0 11-1.414-1.414l.707-.707a1 1 0 011.414 0zM17 11a1 1 0 100-2h-1a1 1 0 100 2h1zm-7 4a1 1 0 011 1v1a1 1 0 11-2 0v-1a1 1 0 011-1zM5.05 6.464A1 1 0 106.465 5.05l-.708-.707a1 1 0 00-1.414 1.414l.707.707zm1.414 8.486l-.707.707a1 1 0 01-1.414-1.414l.707-.707a1 1 0 011.414 1.414zM4 11a1 1 0 100-2H3a1 1 0 000 2h1z" fill-rule="evenodd" clip-rule="evenodd"></path>
+                        </svg>
+                        <!-- Moon Icon (shown in light mode) -->
+                        <svg id="theme-toggle-dark-icon" class="hidden w-5 h-5" fill="currentColor" viewBox="0 0 20 20">
+                            <path d="M17.293 13.293A8 8 0 016.707 2.707a8.001 8.001 0 1010.586 10.586z"></path>
+                        </svg>
+                    </button>
+
+                    <!-- CTA Button (Desktop) -->
+                    <a href="#contact" class="hidden sm:inline-flex items-center justify-center px-4 py-2 text-sm font-medium text-white bg-brand-600 hover:bg-brand-700 rounded-xl shadow-sm transition-colors">
+                        Get Started
+                    </a>
+
+                    <!-- Mobile Menu Hamburger Button -->
+                    <button id="mobile-menu-btn" type="button" aria-label="Open Menu" aria-expanded="false" class="md:hidden p-2.5 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 dark:text-slate-300 dark:hover:text-white dark:hover:bg-slate-800 transition-colors">
+                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path id="menu-icon-open" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
+                            <path id="menu-icon-close" class="hidden" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+                        </svg>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Mobile Navigation Drawer -->
+        <div id="mobile-menu" class="hidden md:hidden border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 pt-2 pb-4 space-y-1">
+            <a href="#features" class="mobile-nav-link block px-3 py-2.5 rounded-xl text-base font-medium text-slate-700 hover:text-brand-600 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800">Features</a>
+            <a href="#interactive" class="mobile-nav-link block px-3 py-2.5 rounded-xl text-base font-medium text-slate-700 hover:text-brand-600 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800">Components</a>
+            <a href="#contact" class="mobile-nav-link block px-3 py-2.5 rounded-xl text-base font-medium text-slate-700 hover:text-brand-600 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800">Contact</a>
+        </div>
+    </header>
+
+    <!-- ================= MAIN CONTENT ================= -->
+    <main class="flex-grow">
+
+        <!-- HERO SECTION -->
+        <section class="relative overflow-hidden py-16 sm:py-24 lg:py-32">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
+                <div class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-brand-50 dark:bg-brand-900/30 border border-brand-100 dark:border-brand-800 text-brand-700 dark:text-brand-300 text-xs font-semibold mb-6">
+                    <span class="w-2 h-2 rounded-full bg-brand-600 animate-pulse"></span>
+                    Ready-to-Use HTML5 Starter Template
+                </div>
+                
+                <h1 class="text-4xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight text-slate-900 dark:text-white max-w-4xl mx-auto leading-tight">
+                    Build modern web applications <span class="text-transparent bg-clip-text bg-gradient-to-r from-brand-600 to-indigo-400">faster than ever.</span>
+                </h1>
+                
+                <p class="mt-6 text-lg sm:text-xl text-slate-600 dark:text-slate-400 max-w-2xl mx-auto leading-relaxed">
+                    A clean, semantic, and responsive single-file starting point equipped with Tailwind CSS, dark mode support, accessible components, and zero build-step friction.
+                </p>
+
+                <div class="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4">
+                    <a href="#interactive" class="w-full sm:w-auto px-6 py-3.5 text-base font-semibold text-white bg-brand-600 hover:bg-brand-700 rounded-xl shadow-md hover:shadow-lg transition-all">
+                        Explore Components
+                    </a>
+                    <button id="copy-starter-btn" type="button" class="w-full sm:w-auto px-6 py-3.5 text-base font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-xl shadow-sm transition-all flex items-center justify-center gap-2">
+                        <svg class="w-5 h-5 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"></path>
+                        </svg>
+                        <span>Copy Starter Snippet</span>
+                    </button>
+                </div>
+            </div>
+        </section>
+
+        <!-- FEATURES GRID SECTION -->
+        <section id="features" class="py-16 bg-white dark:bg-slate-900/50 border-y border-slate-200/80 dark:border-slate-800/80">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+                <div class="text-center max-w-2xl mx-auto mb-12">
+                    <h2 class="text-3xl font-bold tracking-tight text-slate-900 dark:text-white">Core Architecture</h2>
+                    <p class="mt-3 text-slate-600 dark:text-slate-400">Everything you need structured cleanly so you can jump straight into building your product.</p>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-8">
+                    <!-- Feature 1 -->
+                    <div class="p-6 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 hover:border-brand-500/50 transition-colors">
+                        <div class="w-12 h-12 rounded-xl bg-brand-100 dark:bg-brand-900/50 text-brand-600 dark:text-brand-400 flex items-center justify-center mb-4">
+                            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 18h.01M8 21h8a2 2 0 002-2V5a2 2 0 00-2-2H8a2 2 0 00-2 2v14a2 2 0 002 2z"></path>
+                            </svg>
+                        </div>
+                        <h3 class="text-lg font-semibold text-slate-900 dark:text-white mb-2">Mobile-First Responsive</h3>
+                        <p class="text-slate-600 dark:text-slate-400 text-sm leading-relaxed">Fluid grid layouts, responsive typography, and touch-friendly navigation out of the box.</p>
+                    </div>
+
+                    <!-- Feature 2 -->
+                    <div class="p-6 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 hover:border-brand-500/50 transition-colors">
+                        <div class="w-12 h-12 rounded-xl bg-emerald-100 dark:bg-emerald-900/50 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mb-4">
+                            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"></path>
+                            </svg>
+                        </div>
+                        <h3 class="text-lg font-semibold text-slate-900 dark:text-white mb-2">Adaptive Theme Engine</h3>
+                        <p class="text-slate-600 dark:text-slate-400 text-sm leading-relaxed">Automatically detects system theme preferences and persists user toggles in local storage.</p>
+                    </div>
+
+                    <!-- Feature 3 -->
+                    <div class="p-6 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 hover:border-brand-500/50 transition-colors">
+                        <div class="w-12 h-12 rounded-xl bg-amber-100 dark:bg-amber-900/50 text-amber-600 dark:text-amber-400 flex items-center justify-center mb-4">
+                            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path>
+                            </svg>
+                        </div>
+                        <h3 class="text-lg font-semibold text-slate-900 dark:text-white mb-2">Vanilla JS Patterns</h3>
+                        <p class="text-slate-600 dark:text-slate-400 text-sm leading-relaxed">Clean, modular JavaScript event listeners and state handling without framework overhead.</p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- INTERACTIVE PLAYGROUND SECTION -->
+        <section id="interactive" class="py-16">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+                <div class="mb-10">
+                    <h2 class="text-3xl font-bold tracking-tight text-slate-900 dark:text-white">Interactive Placeholders</h2>
+                    <p class="mt-2 text-slate-600 dark:text-slate-400">Test the built-in state management, tabs, and notification patterns.</p>
+                </div>
+
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                    
+                    <!-- Interactive Card 1: State Counter & Progress -->
+                    <div class="p-6 sm:p-8 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
+                        <div class="flex items-center justify-between mb-4">
+                            <h3 class="text-lg font-semibold text-slate-900 dark:text-white">Reactive State Counter</h3>
+                            <span id="counter-badge" class="px-2.5 py-1 text-xs font-semibold rounded-lg bg-brand-100 text-brand-700 dark:bg-brand-900/50 dark:text-brand-300">
+                                Active
+                            </span>
+                        </div>
+                        <p class="text-sm text-slate-600 dark:text-slate-400 mb-6">
+                            A simple DOM-bound counter demonstrating clean event delegation and dynamic progress bar updates.
+                        </p>
+
+                        <!-- Display & Progress Bar -->
+                        <div class="p-5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/70 mb-6">
+                            <div class="flex items-baseline justify-between mb-2">
+                                <span class="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">Current Value</span>
+                                <span id="counter-value" class="text-3xl font-bold text-slate-900 dark:text-white">50%</span>
+                            </div>
+                            <div class="w-full h-3 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                                <div id="counter-progress" class="h-full bg-brand-600 transition-all duration-300 rounded-full" style="width: 50%"></div>
+                            </div>
+                        </div>
+
+                        <!-- Controls -->
+                        <div class="flex flex-wrap items-center gap-3">
+                            <button id="btn-decrement" type="button" class="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-medium text-sm transition-colors">
+                                -10%
+                            </button>
+                            <button id="btn-increment" type="button" class="px-4 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-medium text-sm transition-colors">
+                                +10%
+                            </button>
+                            <button id="btn-reset" type="button" class="ml-auto px-4 py-2.5 rounded-xl text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white font-medium text-sm transition-colors">
+                                Reset
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Interactive Card 2: Accessible Tab Switcher -->
+                    <div class="p-6 sm:p-8 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between">
+                        <div>
+                            <h3 class="text-lg font-semibold text-slate-900 dark:text-white mb-4">Tabbed Content Panel</h3>
+                            
+                            <!-- Tab Buttons -->
+                            <div class="flex p-1 space-x-1 bg-slate-100 dark:bg-slate-800 rounded-xl mb-6" role="tablist">
+                                <button type="button" role="tab" aria-selected="true" data-tab="tab-overview" class="tab-btn flex-1 py-2 px-3 text-sm font-medium rounded-lg bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm transition-all">
+                                    Overview
+                                </button>
+                                <button type="button" role="tab" aria-selected="false" data-tab="tab-structure" class="tab-btn flex-1 py-2 px-3 text-sm font-medium rounded-lg text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all">
+                                    Structure
+                                </button>
+                                <button type="button" role="tab" aria-selected="false" data-tab="tab-usage" class="tab-btn flex-1 py-2 px-3 text-sm font-medium rounded-lg text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all">
+                                    Usage
+                                </button>
+                            </div>
+
+                            <!-- Tab Panels -->
+                            <div id="tab-overview" class="tab-panel text-sm text-slate-600 dark:text-slate-300 space-y-3 leading-relaxed">
+                                <p>This boilerplate uses semantic HTML5 tags (<code class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-brand-600 dark:text-brand-400">&lt;header&gt;</code>, <code class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-brand-600 dark:text-brand-400">&lt;main&gt;</code>, <code class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-brand-600 dark:text-brand-400">&lt;section&gt;</code>, <code class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-brand-600 dark:text-brand-400">&lt;footer&gt;</code>) for optimal SEO and screen reader accessibility.</p>
+                                <p>All utility classes are handled via Tailwind CSS CDN so you can prototype rapidly.</p>
+                            </div>
+
+                            <div id="tab-structure" class="tab-panel hidden text-sm text-slate-600 dark:text-slate-300 space-y-2">
+                                <ul class="list-disc list-inside space-y-1.5">
+                                    <li><strong>Head:</strong> Meta tags, Google Fonts (Inter), Tailwind config.</li>
+                                    <li><strong>Header:</strong> Sticky glassmorphism navbar with mobile drawer.</li>
+                                    <li><strong>Main:</strong> Modular sections with balanced vertical spacing.</li>
+                                    <li><strong>Script:</strong> Wrapped in <code class="text-xs bg-slate-100 dark:bg-slate-800 px-1 py-0.5 rounded">DOMContentLoaded</code> with error handling.</li>
+                                </ul>
+                            </div>
+
+                            <div id="tab-usage" class="tab-panel hidden text-sm text-slate-600 dark:text-slate-300 space-y-3">
+                                <p>Simply replace placeholder text, customize the <code class="text-xs bg-slate-100 dark:bg-slate-800 px-1 py-0.5 rounded">brand</code> color palette in the head script, and connect your API endpoints to the form handler below.</p>
+                            </div>
+                        </div>
+
+                        <div class="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+                            <button type="button" onclick="showToast('Info', 'Tab state is working smoothly!')" class="text-xs font-semibold text-brand-600 dark:text-brand-400 hover:underline">
+                                Trigger Test Notification &rarr;
+                            </button>
+                        </div>
+                    </div>
+
+                </div>
+            </div>
+        </section>
+
+        <!-- CONTACT / FORM SECTION -->
+        <section id="contact" class="py-16 bg-white dark:bg-slate-900/50 border-t border-slate-200/80 dark:border-slate-800/80">
+            <div class="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8">
+                <div class="text-center mb-10">
+                    <h2 class="text-3xl font-bold tracking-tight text-slate-900 dark:text-white">Sample Form Handler</h2>
+                    <p class="mt-2 text-slate-600 dark:text-slate-400">Includes client-side validation and custom toast feedback instead of native alerts.</p>
+                </div>
+
+                <form id="contact-form" class="p-6 sm:p-8 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-6">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-6">
+                        <div>
+                            <label for="name" class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">Full Name</label>
+                            <input type="text" id="name" name="name" required placeholder="Jane Doe"
+                                class="w-full px-4 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-brand-500 transition-shadow">
+                        </div>
+                        <div>
+                            <label for="email" class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">Email Address</label>
+                            <input type="email" id="email" name="email" required placeholder="jane@example.com"
+                                class="w-full px-4 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-brand-500 transition-shadow">
+                        </div>
+                    </div>
+
+                    <div>
+                        <label for="message" class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">Project Details</label>
+                        <textarea id="message" name="message" rows="4" required placeholder="Tell us about what you are building..."
+                            class="w-full px-4 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-brand-500 transition-shadow"></textarea>
+                    </div>
+
+                    <button type="submit" class="w-full sm:w-auto px-6 py-3 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-semibold text-sm shadow-sm transition-colors">
+                        Send Message
+                    </button>
+                </form>
+            </div>
+        </section>
+
+    </main>
+
+    <!-- ================= FOOTER ================= -->
+    <footer class="bg-white dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 py-8">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <p class="text-sm text-slate-500 dark:text-slate-400">
+                &copy; <span id="current-year"></span> Boilerplate.io. Built with clean HTML5 & Tailwind CSS.
+            </p>
+            <div class="flex items-center space-x-6 text-sm text-slate-500 dark:text-slate-400">
+                <a href="#" class="hover:text-brand-600 dark:hover:text-brand-400 transition-colors">Privacy</a>
+                <a href="#" class="hover:text-brand-600 dark:hover:text-brand-400 transition-colors">Terms</a>
+                <a href="#" class="hover:text-brand-600 dark:hover:text-brand-400 transition-colors">GitHub</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- ================= TOAST NOTIFICATION CONTAINER ================= -->
+    <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-3 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
+
+    <!-- Hidden textarea for safe clipboard copying -->
+    <textarea id="clipboard-helper" class="sr-only" aria-hidden="true"></textarea>
+
+    <!-- ================= APPLICATION LOGIC ================= -->
+    <script>
+        /**
+         * Displays a non-intrusive toast notification in the bottom-right corner.
+         * @param {string} title - The bold heading of the notification.
+         * @param {string} message - The body text of the notification.
+         */
+        function showToast(title, message) {
+            const container = document.getElementById('toast-container');
+            if (!container) return;
+
+            const toast = document.createElement('div');
+            toast.className = 'pointer-events-auto flex items-start gap-3 p-4 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-lg transform transition-all duration-300 translate-y-4 opacity-0';
+            
+            toast.innerHTML = `
+                <div class="flex-shrink-0 w-6 h-6 rounded-full bg-brand-100 dark:bg-brand-900/60 text-brand-600 dark:text-brand-400 flex items-center justify-center mt-0.5">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
+                    </svg>
+                </div>
+                <div class="flex-1">
+                    <h4 class="text-sm font-semibold text-slate-900 dark:text-white">${title}</h4>
+                    <p class="text-xs text-slate-600 dark:text-slate-300 mt-0.5">${message}</p>
+                </div>
+                <button type="button" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200" aria-label="Close">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+                    </svg>
+                </button>
+            `;
+
+            // Close button handler
+            toast.querySelector('button').addEventListener('click', () => removeToast(toast));
+
+            container.appendChild(toast);
+
+            // Trigger entrance animation
+            requestAnimationFrame(() => {
+                toast.classList.remove('translate-y-4', 'opacity-0');
+            });
+
+            // Auto dismiss after 4 seconds
+            setTimeout(() => removeToast(toast), 4000);
+        }
+
+        function removeToast(toast) {
+            toast.classList.add('opacity-0', 'translate-y-2');
+            setTimeout(() => {
+                if (toast.parentElement) toast.remove();
+            }, 300);
+        }
+
+        // Initialize interactive components once the DOM is ready
+        document.addEventListener('DOMContentLoaded', () => {
+            try {
+                // 1. Set Dynamic Copyright Year
+                const yearEl = document.getElementById('current-year');
+                if (yearEl) yearEl.textContent = new Date().getFullYear();
+
+                // 2. Dark / Light Theme Toggle Logic
+                const themeToggleBtn = document.getElementById('theme-toggle');
+                const darkIcon = document.getElementById('theme-toggle-dark-icon');
+                const lightIcon = document.getElementById('theme-toggle-light-icon');
+
+                // Determine initial theme
+                const isDark = localStorage.getItem('color-theme') === 'dark' || 
+                    (!('color-theme' in localStorage) && window.matchMedia('(prefers-color-scheme: dark)').matches);
+
+                if (isDark) {
+                    document.documentElement.classList.add('dark');
+                    lightIcon.classList.remove('hidden');
+                } else {
+                    document.documentElement.classList.remove('dark');
+                    darkIcon.classList.remove('hidden');
+                }
+
+                themeToggleBtn.addEventListener('click', () => {
+                    darkIcon.classList.toggle('hidden');
+                    lightIcon.classList.toggle('hidden');
+
+                    if (document.documentElement.classList.contains('dark')) {
+                        document.documentElement.classList.remove('dark');
+                        localStorage.setItem('color-theme', 'light');
+                    } else {
+                        document.documentElement.classList.add('dark');
+                        localStorage.setItem('color-theme', 'dark');
+                    }
+                });
+
+                // 3. Mobile Navigation Drawer Logic
+                const mobileMenuBtn = document.getElementById('mobile-menu-btn');
+                const mobileMenu = document.getElementById('mobile-menu');
+                const iconOpen = document.getElementById('menu-icon-open');
+                const iconClose = document.getElementById('menu-icon-close');
+
+                function toggleMobileMenu() {
+                    const isHidden = mobileMenu.classList.toggle('hidden');
+                    mobileMenuBtn.setAttribute('aria-expanded', !isHidden);
+                    iconOpen.classList.toggle('hidden', !isHidden);
+                    iconClose.classList.toggle('hidden', isHidden);
+                }
+
+                mobileMenuBtn.addEventListener('click', toggleMobileMenu);
+
+                // Close mobile menu when a link is clicked
+                document.querySelectorAll('.mobile-nav-link').forEach(link => {
+                    link.addEventListener('click', () => {
+                        if (!mobileMenu.classList.contains('hidden')) toggleMobileMenu();
+                    });
+                });
+
+                // 4. Reactive Counter & Progress Bar Logic
+                let progressValue = 50;
+                const counterDisplay = document.getElementById('counter-value');
+                const counterProgress = document.getElementById('counter-progress');
+
+                function updateProgress(newValue) {
+                    progressValue = Math.max(0, Math.min(100, newValue));
+                    counterDisplay.textContent = `${progressValue}%`;
+                    counterProgress.style.width = `${progressValue}%`;
+                }
+
+                document.getElementById('btn-decrement').addEventListener('click', () => updateProgress(progressValue - 10));
+                document.getElementById('btn-increment').addEventListener('click', () => updateProgress(progressValue + 10));
+                document.getElementById('btn-reset').addEventListener('click', () => updateProgress(50));
+
+                // 5. Tab Switcher Logic
+                const tabButtons = document.querySelectorAll('.tab-btn');
+                const tabPanels = document.querySelectorAll('.tab-panel');
+
+                tabButtons.forEach(btn => {
+                    btn.addEventListener('click', () => {
+                        const targetId = btn.getAttribute('data-tab');
+
+                        // Update button styles and ARIA states
+                        tabButtons.forEach(b => {
+                            b.setAttribute('aria-selected', 'false');
+                            b.classList.remove('bg-white', 'dark:bg-slate-900', 'text-slate-900', 'dark:text-white', 'shadow-sm');
+                            b.classList.add('text-slate-600', 'dark:text-slate-400');
+                        });
+
+                        btn.setAttribute('aria-selected', 'true');
+                        btn.classList.add('bg-white', 'dark:bg-slate-900', 'text-slate-900', 'dark:text-white', 'shadow-sm');
+                        btn.classList.remove('text-slate-600', 'dark:text-slate-400');
+
+                        // Show active panel
+                        tabPanels.forEach(panel => {
+                            if (panel.id === targetId) {
+                                panel.classList.remove('hidden');
+                            } else {
+                                panel.classList.add('hidden');
+                            }
+                        });
+                    });
+                });
+
+                // 6. Clipboard Copy Utility (iFrame-safe)
+                const copyBtn = document.getElementById('copy-starter-btn');
+                const clipboardHelper = document.getElementById('clipboard-helper');
+
+                copyBtn.addEventListener('click', () => {
+                    clipboardHelper.value = '<!DOCTYPE html>\n<html lang="en">\n<!-- Modern Boilerplate Ready -->\n</html>';
+                    clipboardHelper.select();
+                    try {
+                        document.execCommand('copy');
+                        showToast('Copied!', 'Starter snippet copied to your clipboard.');
+                    } catch (err) {
+                        showToast('Notice', 'Unable to access clipboard automatically.');
+                    }
+                });
+
+                // 7. Sample Form Submission Handler
+                const contactForm = document.getElementById('contact-form');
+                contactForm.addEventListener('submit', (e) => {
+                    e.preventDefault();
+                    const name = document.getElementById('name').value.trim();
+                    showToast('Message Sent', `Thanks ${name || 'there'}! Your form submission was captured.`);
+                    contactForm.reset();
+                });
+
+            } catch (error) {
+                console.error('Initialization error:', error);
+            }
+        });
+    </script>
+</body>
+</html>

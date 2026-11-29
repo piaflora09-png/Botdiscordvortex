@@ -8,6 +8,7 @@ import {
   AttachmentBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ChannelSelectMenuBuilder,
   ChannelType,
   Client,
   ContainerBuilder,
@@ -34,7 +35,7 @@ import {
 dotenv.config();
 
 // ============================================================================
-// CONFIGURATION
+// CONFIGURATION (Environment + Remote Website Sync + $setup-stock Overrides)
 // ============================================================================
 const BOT_TOKEN = sanitizeSecret(process.env.DISCORD_BOT_TOKEN || '');
 const GUILD_ID = (process.env.GUILD_ID || '').trim();
@@ -42,6 +43,15 @@ const TICKET_CATEGORY_ID = (process.env.TICKET_CATEGORY_ID || '').trim();
 const ORDER_NOTIFICATION_CHANNEL_ID = (process.env.ORDER_NOTIFICATION_CHANNEL_ID || '').trim();
 const STAFF_ROLE_ID = (process.env.STAFF_ROLE_ID || '').trim();
 const SUPPORT_CHANNEL_ID = (process.env.SUPPORT_CHANNEL_ID || '').trim();
+const STOCK_ADDED_CHANNEL_ID = (process.env.STOCK_ADDED_CHANNEL_ID || '').trim();
+const SOLD_LOG_CHANNEL_ID = (process.env.SOLD_LOG_CHANNEL_ID || '').trim();
+const TRANSCRIPT_CHANNEL_ID = (process.env.TRANSCRIPT_CHANNEL_ID || '').trim();
+const VOUCH_CHANNEL_ID = (process.env.VOUCH_CHANNEL_ID || '').trim();
+const PROMO_DROP_CHANNEL_ID = (process.env.PROMO_DROP_CHANNEL_ID || '').trim();
+const VIP_ROLE_ID = (process.env.VIP_ROLE_ID || '').trim();
+const BIG_SPENDER_ROLE_ID = (process.env.BIG_SPENDER_ROLE_ID || '').trim();
+const BIG_SPENDER_MIN_CENTS = Number(process.env.BIG_SPENDER_MIN_CENTS || 5000);
+const IDLE_TICKET_REMINDER_HOURS = Number(process.env.IDLE_TICKET_REMINDER_HOURS ?? 12);
 const WEBSITE_URL = (process.env.WEBSITE_URL || '').trim().replace(/\/$/, '');
 const VORTEX_BRIDGE_SECRET = (process.env.VORTEX_BRIDGE_SECRET || '').trim();
 const SYNC_INTERVAL_MS = Math.max(2500, Number(process.env.SYNC_INTERVAL_MS || 4000));
@@ -64,7 +74,43 @@ const state = {
   orders: {},
   dispatchedOrderNumbers: new Set(),
   dispatchedReceipts: new Set(),
+  dynamicConfig: {},
+  remoteConfig: {},
+  userProfiles: [],
+  vouches: [],
+  giveaways: [],
+  flashSales: [],
+  ticketActivity: {},
 };
+
+const ENV_DEFAULTS = {
+  ticketCategoryId: TICKET_CATEGORY_ID,
+  orderNotificationChannelId: ORDER_NOTIFICATION_CHANNEL_ID,
+  staffRoleId: STAFF_ROLE_ID,
+  supportChannelId: SUPPORT_CHANNEL_ID,
+  stockAddedChannelId: STOCK_ADDED_CHANNEL_ID,
+  soldLogChannelId: SOLD_LOG_CHANNEL_ID,
+  transcriptChannelId: TRANSCRIPT_CHANNEL_ID,
+  vouchChannelId: VOUCH_CHANNEL_ID,
+  promoDropChannelId: PROMO_DROP_CHANNEL_ID,
+  vipRoleId: VIP_ROLE_ID,
+  bigSpenderRoleId: BIG_SPENDER_ROLE_ID,
+};
+
+function getCfg(key) {
+  return String(
+    state.dynamicConfig?.[key] ||
+      state.remoteConfig?.[key] ||
+      ENV_DEFAULTS[key] ||
+      ''
+  ).trim();
+}
+
+function getCfgNum(key, fallback) {
+  const raw = state.remoteConfig?.[key];
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  return fallback;
+}
 
 function loadLocalState() {
   try {
@@ -79,6 +125,18 @@ function loadLocalState() {
     }
     if (Array.isArray(raw.dispatchedReceipts)) {
       raw.dispatchedReceipts.forEach((n) => state.dispatchedReceipts.add(n));
+    }
+    if (raw.dynamicConfig && typeof raw.dynamicConfig === 'object') {
+      state.dynamicConfig = raw.dynamicConfig;
+    }
+    if (raw.remoteConfig && typeof raw.remoteConfig === 'object') {
+      state.remoteConfig = raw.remoteConfig;
+    }
+    if (Array.isArray(raw.giveaways)) state.giveaways = raw.giveaways;
+    if (Array.isArray(raw.flashSales)) state.flashSales = raw.flashSales;
+    if (Array.isArray(raw.vouches)) state.vouches = raw.vouches;
+    if (raw.ticketActivity && typeof raw.ticketActivity === 'object') {
+      state.ticketActivity = raw.ticketActivity;
     }
   } catch (err) {
     console.warn('[VortexBot] Could not read local state:', err.message);
@@ -97,6 +155,12 @@ function saveLocalState() {
           orders: state.orders,
           dispatched: Array.from(state.dispatchedOrderNumbers),
           dispatchedReceipts: Array.from(state.dispatchedReceipts),
+          dynamicConfig: state.dynamicConfig,
+          remoteConfig: state.remoteConfig,
+          giveaways: state.giveaways,
+          flashSales: state.flashSales,
+          vouches: state.vouches.slice(0, 100),
+          ticketActivity: state.ticketActivity,
         },
         null,
         2
@@ -910,7 +974,8 @@ async function buildV2PurchaseTicketContainer({ order, items, buyerNote }) {
 
   container.addActionRowComponents(staffControls1, staffControls2);
 
-  const staffPing = STAFF_ROLE_ID ? `<@&${STAFF_ROLE_ID}>` : 'Staff';
+  const staffRoleId = getCfg('staffRoleId');
+  const staffPing = staffRoleId ? `<@&${staffRoleId}>` : 'Staff';
   container.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(
       `-# ${staffPing} notified · Live synced with VortexShop Website · Use \`/track <item>\` anytime`
@@ -1032,9 +1097,17 @@ async function buildV2CompletionReceiptContainer({
     );
   }
 
-  const linkButtons = [];
+  const actionButtons = [];
+  if (order.status === 'COMPLETED' && !order.orderNumber.includes('TEST')) {
+    actionButtons.push(
+      new ButtonBuilder()
+        .setCustomId(`vs_vouch:OPEN:${order.orderNumber}`)
+        .setLabel('Leave Review / Vouch')
+        .setStyle(ButtonStyle.Primary)
+    );
+  }
   if (WEBSITE_URL) {
-    linkButtons.push(
+    actionButtons.push(
       new ButtonBuilder()
         .setLabel('Open Printable / PNG Receipt')
         .setStyle(ButtonStyle.Link)
@@ -1042,15 +1115,15 @@ async function buildV2CompletionReceiptContainer({
     );
   }
   if (forBuyerDm && order.discordChannelUrl) {
-    linkButtons.push(
+    actionButtons.push(
       new ButtonBuilder()
         .setLabel('View Ticket Channel')
         .setStyle(ButtonStyle.Link)
         .setURL(order.discordChannelUrl)
     );
   }
-  if (linkButtons.length > 0) {
-    container.addActionRowComponents(new ActionRowBuilder().addComponents(...linkButtons));
+  if (actionButtons.length > 0) {
+    container.addActionRowComponents(new ActionRowBuilder().addComponents(...actionButtons));
   }
 
   container.addTextDisplayComponents(
@@ -1243,6 +1316,157 @@ function buildOpenItemTicketModal(
   return modal;
 }
 
+function buildVouchModal(orderNumber = 'GENERAL') {
+  const modal = new ModalBuilder()
+    .setCustomId(`vs_modal:VOUCH:${orderNumber}`)
+    .setTitle('VortexShop — Submit Buyer Vouch');
+
+  const ratingInput = new TextInputBuilder()
+    .setCustomId('rating')
+    .setLabel('Star Rating (1 to 5)')
+    .setValue('5')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(true)
+    .setMaxLength(1);
+
+  const productInput = new TextInputBuilder()
+    .setCustomId('product_name')
+    .setLabel('Product Purchased')
+    .setPlaceholder('Leave blank to auto-fill from order')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false)
+    .setMaxLength(100);
+
+  const commentInput = new TextInputBuilder()
+    .setCustomId('comment')
+    .setLabel('Your Review / Experience')
+    .setPlaceholder('Fast delivery, legit items, trusted middleman...')
+    .setStyle(TextInputStyle.Paragraph)
+    .setRequired(true)
+    .setMaxLength(400);
+
+  modal.addComponents(
+    new ActionRowBuilder().addComponents(ratingInput),
+    new ActionRowBuilder().addComponents(productInput),
+    new ActionRowBuilder().addComponents(commentInput)
+  );
+  return modal;
+}
+
+function buildSetupStockInteractiveMessage() {
+  const stockAddedId = getCfg('stockAddedChannelId');
+  const soldLogId = getCfg('soldLogChannelId');
+
+  const container = new ContainerBuilder()
+    .setAccentColor(0x7c3aed)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        [
+          '# VortexShop — Stock & Sales Channel Setup',
+          'Pick which Discord channels should receive automatic **Stock Added** alerts and **Sold Item** notifications.',
+          `**Stock Added Channel:** ${stockAddedId ? `<#${stockAddedId}>` : '`Not set yet`'}`,
+          `**Sold Items Channel:** ${soldLogId ? `<#${soldLogId}>` : '`Not set yet`'}`,
+          '-# Or pass channels directly: `$setup-stock #stock-added #sold-items`',
+        ].join('\n')
+      )
+    )
+    .addSeparatorComponents(
+      new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
+    )
+    .addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ChannelSelectMenuBuilder()
+          .setCustomId('vs_cfg_select:stockAddedChannelId')
+          .setPlaceholder('Select channel for Stock Added alerts...')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+      )
+    )
+    .addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ChannelSelectMenuBuilder()
+          .setCustomId('vs_cfg_select:soldLogChannelId')
+          .setPlaceholder('Select channel for Sold Item announcements...')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+      )
+    );
+
+  return container;
+}
+
+function buildMyOrdersContainer(discordId, username) {
+  const myOrders = Object.values(state.orders)
+    .filter((o) => o.discordId === discordId)
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+  const completed = myOrders.filter((o) => o.status === 'COMPLETED');
+  const totalSpentCents = completed.reduce((sum, o) => sum + (Number(o.totalCents) || 0), 0);
+
+  const container = new ContainerBuilder().setAccentColor(0x3b82f6);
+  if (myOrders.length === 0) {
+    container.addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        [
+          `# VortexShop Orders — @${username}`,
+          'You do not have any orders linked to this Discord account yet.',
+          `Run \`/ticket\` or \`${COMMAND_PREFIX}ticket\` to open an order ticket.`,
+        ].join('\n')
+      )
+    );
+    return container;
+  }
+
+  const lines = myOrders.slice(0, 8).map((o) => {
+    const itemsSummary = (o.items || []).map((i) => `${i.productName} ×${i.quantity}`).join(', ').slice(0, 60);
+    const total = o.totalCents > 0 ? formatCents(o.totalCents) : 'Pending';
+    const ch = o.discordChannelId ? ` · <#${o.discordChannelId}>` : '';
+    return `• \`${o.orderNumber}\` — **${itemsSummary || 'Order'}** · ${total} · \`${o.status}\`${ch}`;
+  });
+
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(
+      [
+        `# Your VortexShop Orders (${myOrders.length})`,
+        `**Completed:** \`${completed.length}\` · **Lifetime Spend:** **${formatCents(totalSpentCents)}**`,
+        '',
+        ...lines,
+      ].join('\n')
+    )
+  );
+  return container;
+}
+
+function buildPointsContainer(discordId, username) {
+  const profile = (state.userProfiles || []).find((p) => p.discordId === discordId);
+  const myOrders = Object.values(state.orders).filter(
+    (o) => o.discordId === discordId && o.status === 'COMPLETED'
+  );
+  const totalSpentCents = myOrders.reduce((s, o) => s + (Number(o.totalCents) || 0), 0);
+  const estimatedPoints = profile?.loyaltyPoints ?? Math.floor(totalSpentCents / 100) * 10;
+  const minSpenderCents = getCfgNum('bigSpenderMinCents', BIG_SPENDER_MIN_CENTS);
+  const tier =
+    totalSpentCents >= minSpenderCents
+      ? 'Big Spender VIP'
+      : myOrders.length >= 1
+        ? 'Verified Buyer'
+        : 'Explorer';
+
+  return new ContainerBuilder()
+    .setAccentColor(0x10b981)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        [
+          `# VortexShop Rewards — @${username}`,
+          `**Loyalty Points:** \`${estimatedPoints.toLocaleString()} pts\` (Worth **${formatCents(Math.floor(estimatedPoints / 100) * 100)}** credit)`,
+          `**Buyer Tier:** \`${tier}\` · **Completed Orders:** \`${myOrders.length}\` · **Spend:** **${formatCents(totalSpentCents)}**`,
+          ...(profile?.referralCode ? [`**Referral Code:** \`${profile.referralCode}\``] : []),
+          ...(!profile
+            ? ['', '-# Sign in on the website `/account` page and link Discord to sync live points.']
+            : []),
+        ].join('\n')
+      )
+    );
+}
+
 // ============================================================================
 // DISCORD CLIENT & SLASH + PREFIX ($) COMMANDS
 // ============================================================================
@@ -1266,6 +1490,24 @@ function getSlashCommandsJson() {
       .setName('setup')
       .setDescription('Deploy the VortexShop Components V2 purchase & ticket panel (Staff only)')
       .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels),
+    new SlashCommandBuilder()
+      .setName('setup-stock')
+      .setDescription('Configure Stock Added & Sold Items announcement channels (Staff only)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+      .addChannelOption((opt) =>
+        opt
+          .setName('stock_added')
+          .setDescription('Channel for automatic stock-added announcements')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+          .setRequired(false)
+      )
+      .addChannelOption((opt) =>
+        opt
+          .setName('sold_items')
+          .setDescription('Channel for automatic sold-item notifications')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+          .setRequired(false)
+      ),
     new SlashCommandBuilder()
       .setName('ticket')
       .setDescription('Open a private ticket and auto-track an item from VortexShop')
@@ -1318,6 +1560,35 @@ function getSlashCommandsJson() {
           .setRequired(true)
       ),
     new SlashCommandBuilder()
+      .setName('myorders')
+      .setDescription('Check your recent VortexShop orders and lifetime spend'),
+    new SlashCommandBuilder()
+      .setName('points')
+      .setDescription('Check your VortexShop loyalty points, VIP tier & referral code'),
+    new SlashCommandBuilder()
+      .setName('vouch')
+      .setDescription('Submit a verified buyer review / vouch into #vouches')
+      .addIntegerOption((opt) =>
+        opt
+          .setName('rating')
+          .setDescription('Star rating (1 to 5)')
+          .setMinValue(1)
+          .setMaxValue(5)
+          .setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName('comment')
+          .setDescription('Your review comment')
+          .setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName('order_id')
+          .setDescription('Optional Order ID (e.g. #VS-1024)')
+          .setRequired(false)
+      ),
+    new SlashCommandBuilder()
       .setName('stock')
       .setDescription('Check live product availability and price in VortexShop')
       .addStringOption((opt) =>
@@ -1327,11 +1598,81 @@ function getSlashCommandsJson() {
           .setRequired(false)
       ),
     new SlashCommandBuilder()
+      .setName('drop')
+      .setDescription('Post a promo drop or new release alert into announcements (Staff only)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+      .addStringOption((opt) =>
+        opt.setName('title').setDescription('Headline for the promo drop').setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt.setName('message').setDescription('Promo description').setRequired(false)
+      )
+      .addStringOption((opt) =>
+        opt.setName('promo_code').setDescription('Optional discount promo code').setRequired(false)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName('item')
+          .setDescription('Optional featured item to highlight')
+          .setAutocomplete(true)
+          .setRequired(false)
+      ),
+    new SlashCommandBuilder()
+      .setName('giveaway')
+      .setDescription('Start an interactive timed giveaway in Discord (Staff only)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+      .addStringOption((opt) =>
+        opt.setName('prize').setDescription('Prize to give away').setRequired(true)
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName('minutes')
+          .setDescription('Duration in minutes (default: 60)')
+          .setMinValue(1)
+          .setMaxValue(10080)
+          .setRequired(false)
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName('winners')
+          .setDescription('Number of winners (default: 1)')
+          .setMinValue(1)
+          .setMaxValue(10)
+          .setRequired(false)
+      ),
+    new SlashCommandBuilder()
+      .setName('flashsale')
+      .setDescription('Launch a timed flash sale on a catalog item (Staff only)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
+      .addStringOption((opt) =>
+        opt
+          .setName('item')
+          .setDescription('Product to discount')
+          .setAutocomplete(true)
+          .setRequired(true)
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName('discount_percent')
+          .setDescription('Discount percentage (e.g. 20)')
+          .setMinValue(5)
+          .setMaxValue(90)
+          .setRequired(true)
+      )
+      .addIntegerOption((opt) =>
+        opt
+          .setName('minutes')
+          .setDescription('Duration in minutes (default: 30)')
+          .setMinValue(1)
+          .setMaxValue(1440)
+          .setRequired(false)
+      ),
+    new SlashCommandBuilder()
       .setName('help')
       .setDescription('Display all available VortexShop Bot commands'),
     new SlashCommandBuilder()
       .setName('close')
-      .setDescription('Close the current VortexShop ticket channel'),
+      .setDescription('Archive transcript and close the current VortexShop ticket channel'),
     new SlashCommandBuilder()
       .setName('addstaff')
       .setDescription('Add an authorized staff member to this ticket (Staff only)')
@@ -1352,7 +1693,8 @@ function getSlashCommandsJson() {
 
 function isStaffMember(member) {
   if (!member) return false;
-  if (STAFF_ROLE_ID && member.roles?.cache?.has(STAFF_ROLE_ID)) return true;
+  const staffRoleId = getCfg('staffRoleId');
+  if (staffRoleId && member.roles?.cache?.has(staffRoleId)) return true;
   if (member.permissions?.has(PermissionFlagsBits.ManageChannels)) return true;
   if (member.permissions?.has(PermissionFlagsBits.Administrator)) return true;
   return false;
@@ -1457,9 +1799,10 @@ async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = tr
         ],
       });
     }
-    if (STAFF_ROLE_ID) {
+    const staffRoleId = getCfg('staffRoleId');
+    if (staffRoleId) {
       overwrites.push({
-        id: STAFF_ROLE_ID,
+        id: staffRoleId,
         allow: [
           PermissionFlagsBits.ViewChannel,
           PermissionFlagsBits.SendMessages,
@@ -1473,7 +1816,7 @@ async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = tr
     const channel = await guild.channels.create({
       name: `ticket-${channelSlug}`,
       type: ChannelType.GuildText,
-      parent: TICKET_CATEGORY_ID || undefined,
+      parent: getCfg('ticketCategoryId') || undefined,
       topic: `VortexShop Order ${enrichedOrder.orderNumber} | Item: ${enrichedItems[0]?.productName || 'Order'} | Customer: ${enrichedOrder.discordUsername}`,
       permissionOverwrites: overwrites,
     });
@@ -1495,6 +1838,12 @@ async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = tr
     enrichedOrder.discordChannelId = channel.id;
     enrichedOrder.discordChannelUrl = channelUrl;
     state.orders[enrichedOrder.orderNumber] = enrichedOrder;
+    state.ticketActivity[channel.id] = {
+      channelId: channel.id,
+      orderNumber: enrichedOrder.orderNumber,
+      buyerDiscordId: enrichedOrder.discordId,
+      lastMessageAt: new Date().toISOString(),
+    };
     saveLocalState();
 
     await sendNotificationChannelOrderCard({
@@ -1538,12 +1887,13 @@ async function sendNotificationChannelOrderCard({
   appliedSales = [],
   actorName,
 }) {
-  if (!ORDER_NOTIFICATION_CHANNEL_ID) return false;
+  const notifChannelId = getCfg('orderNotificationChannelId');
+  if (!notifChannelId) return false;
   const targetGuild = guild || (await getTargetGuild());
   if (!targetGuild) return false;
 
   const notifChannel = await targetGuild.channels
-    .fetch(ORDER_NOTIFICATION_CHANNEL_ID)
+    .fetch(notifChannelId)
     .catch(() => null);
   if (!notifChannel || !notifChannel.isTextBased()) return false;
 
@@ -1556,7 +1906,7 @@ async function sendNotificationChannelOrderCard({
       forBuyerDm: false,
       filePrefix: 'notif_rcpt',
     });
-    const sent = await notifChannel
+    return await notifChannel
       .send({
         components: [receiptBuilt.container],
         files: receiptBuilt.files.length > 0 ? receiptBuilt.files : undefined,
@@ -1564,7 +1914,6 @@ async function sendNotificationChannelOrderCard({
       })
       .then(() => true)
       .catch(() => false);
-    return sent;
   }
 
   const customerMention = /^\d{15,22}$/.test(String(order.discordId || ''))
@@ -1655,6 +2004,544 @@ async function sendBuyerReceiptDM({ order, appliedSales = [], actorName = 'Staff
   }
 }
 
+async function notifyStockAdded(entries = []) {
+  const channelId = getCfg('stockAddedChannelId');
+  if (!channelId || !entries.length || !client.isReady()) return false;
+  const guild = await getTargetGuild();
+  const ch = await guild?.channels.fetch(channelId).catch(() => null);
+  if (!ch || !ch.isTextBased()) return false;
+
+  for (const entry of entries.slice(0, 6)) {
+    const { product, addedQty, previousStock, isNewProduct } = entry;
+    const container = new ContainerBuilder().setAccentColor(0x10b981);
+    const media = product.primaryImageUrl
+      ? await prepareDiscordMedia(product.primaryImageUrl, `stock_${String(product.id).slice(0, 12)}`)
+      : null;
+    const files = media?.file ? [media.file] : [];
+
+    const headline = isNewProduct
+      ? `### New Product Stock Added: ${product.name}`
+      : `### Stock Replenished: ${product.name}`;
+    const bodyLines = [
+      headline,
+      `**Category:** ${product.categoryName || 'General'}  ·  **Price:** **${formatCents(product.priceCents)}**`,
+      `**Added:** \`+${addedQty}\` unit(s) (was \`${previousStock}\`)  ·  **Live Stock:** \`${product.stock}\` available`,
+    ];
+
+    if (media) {
+      container.addSectionComponents(
+        new SectionBuilder()
+          .addTextDisplayComponents(new TextDisplayBuilder().setContent(bodyLines.join('\n')))
+          .setThumbnailAccessory(new ThumbnailBuilder().setURL(media.url).setDescription(product.name))
+      );
+    } else {
+      container.addTextDisplayComponents(new TextDisplayBuilder().setContent(bodyLines.join('\n')));
+    }
+
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`vs_quickbuy:${product.id}`)
+        .setLabel('Buy Now (Open Ticket)')
+        .setStyle(ButtonStyle.Primary)
+    );
+    if (WEBSITE_URL && product.slug) {
+      row.addComponents(
+        new ButtonBuilder()
+          .setLabel('View on Storefront')
+          .setStyle(ButtonStyle.Link)
+          .setURL(`${WEBSITE_URL}/product/${product.slug}`)
+      );
+    }
+    container.addActionRowComponents(row);
+
+    await ch
+      .send({
+        components: [container],
+        files: files.length > 0 ? files : undefined,
+        flags: MessageFlags.IsComponentsV2,
+      })
+      .catch(() => {});
+  }
+  return true;
+}
+
+async function notifyItemSold(order, appliedSales = [], actorName = 'Staff') {
+  const channelId = getCfg('soldLogChannelId');
+  if (!channelId || !order || !client.isReady()) return false;
+  const guild = await getTargetGuild();
+  const ch = await guild?.channels.fetch(channelId).catch(() => null);
+  if (!ch || !ch.isTextBased()) return false;
+
+  const buyerLabel = /^\d{15,22}$/.test(String(order.discordId || ''))
+    ? `<@${order.discordId}>`
+    : order.discordUsername || order.customerName || 'Verified Buyer';
+
+  const items = order.items || [];
+  const lines = items.map((item) => {
+    const prod = findBestCatalogProduct(item.productName, item.productId);
+    const sale = appliedSales.find((s) => s.productId === item.productId);
+    const qty = sale?.quantity || item.quantity || 1;
+    const stockInfo = prod
+      ? prod.stock <= 0
+        ? 'Sold Out'
+        : `${prod.stock} remaining`
+      : 'Synced';
+    return `• **${item.productName}** × \`${qty}\` — **${
+      item.unitPriceCents > 0 ? formatCents(item.unitPriceCents * qty) : 'Confirmed'
+    }** (${stockInfo})`;
+  });
+
+  const media = await collectOrderMediaGallery(items, `sold_${String(order.orderNumber || 'ord').replace(/[^a-zA-Z0-9]/g, '')}`);
+  const container = new ContainerBuilder().setAccentColor(0xf59e0b);
+  const header = [
+    `### Item Sold · Order \`${order.orderNumber}\``,
+    `**Buyer:** ${buyerLabel}  ·  **Handled by:** \`${actorName}\``,
+    `**Total:** ${order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Verified Settlement'}`,
+    '',
+    ...(lines.length > 0 ? lines : ['• Completed VortexShop Order']),
+  ].join('\n');
+
+  if (media.entries[0]) {
+    container.addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(header))
+        .setThumbnailAccessory(
+          new ThumbnailBuilder().setURL(media.entries[0].url).setDescription(media.entries[0].description)
+        )
+    );
+  } else {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(header));
+  }
+
+  await ch
+    .send({
+      components: [container],
+      files: media.files.length > 0 ? media.files : undefined,
+      flags: MessageFlags.IsComponentsV2,
+    })
+    .catch(() => {});
+  return true;
+}
+
+async function archiveTicketTranscript(channel, order, closedBy) {
+  if (!channel || !client.isReady()) return false;
+  if (state.ticketActivity[channel.id]) {
+    delete state.ticketActivity[channel.id];
+    saveLocalState();
+  }
+  const targetChannelId = getCfg('transcriptChannelId') || getCfg('orderNotificationChannelId');
+  if (!targetChannelId) return false;
+
+  const messages = await channel.messages.fetch({ limit: 100 }).catch(() => null);
+  if (!messages) return false;
+
+  const sorted = Array.from(messages.values()).sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+  const lines = [
+    '========================================================================',
+    'VORTEXSHOP TICKET TRANSCRIPT',
+    `Channel: #${channel.name} (${channel.id})`,
+    `Order: ${order ? `${order.orderNumber} (${order.status})` : 'Support Ticket'}`,
+    `Customer: ${order ? `${order.discordUsername} (${order.discordId})` : 'N/A'}`,
+    `Closed By: ${closedBy}`,
+    `Archived At: ${new Date().toUTCString()}`,
+    `Messages Captured: ${sorted.length}`,
+    '========================================================================',
+    '',
+  ];
+
+  for (const msg of sorted) {
+    const ts = new Date(msg.createdTimestamp).toISOString().replace('T', ' ').slice(0, 19);
+    const author = `${msg.author.username}${msg.author.bot ? ' [BOT]' : ''}`;
+    const bodyParts = [];
+    if (msg.content?.trim()) bodyParts.push(msg.content.trim());
+    if (msg.attachments.size > 0) {
+      bodyParts.push(
+        `[Attachments: ${Array.from(msg.attachments.values())
+          .map((a) => a.url)
+          .join(', ')}]`
+      );
+    }
+    if (msg.embeds.length > 0) {
+      bodyParts.push(
+        `[Embed: ${msg.embeds
+          .map((e) => e.title || e.description || '')
+          .filter(Boolean)
+          .join(' | ')}]`
+      );
+    }
+    lines.push(`[${ts} UTC] ${author}: ${bodyParts.join(' ') || '[Interactive V2 Card]'}`);
+  }
+
+  const transcriptBuffer = Buffer.from(lines.join('\n'), 'utf8');
+  const fileAttachment = new AttachmentBuilder(transcriptBuffer, {
+    name: `transcript-${channel.name}.txt`,
+  });
+
+  const guild = await getTargetGuild();
+  const logCh = await guild?.channels.fetch(targetChannelId).catch(() => null);
+  if (logCh && logCh.isTextBased()) {
+    const summary = new ContainerBuilder()
+      .setAccentColor(0x64748b)
+      .addTextDisplayComponents(
+        new TextDisplayBuilder().setContent(
+          [
+            `### Ticket Transcript Saved · \`#${channel.name}\``,
+            `**Order:** ${order ? `\`${order.orderNumber}\` (${order.status})` : 'Support Ticket'}`,
+            `**Closed By:** \`${closedBy}\` · **Messages:** \`${sorted.length}\``,
+          ].join('\n')
+        )
+      );
+    await logCh
+      .send({
+        components: [summary],
+        files: [fileAttachment],
+        flags: MessageFlags.IsComponentsV2,
+      })
+      .catch(() => {});
+  }
+
+  if (order?.discordId && /^\d{15,22}$/.test(order.discordId)) {
+    const buyer = await client.users.fetch(order.discordId).catch(() => null);
+    if (buyer) {
+      await buyer
+        .send({
+          content: `Transcript copy for VortexShop ticket **#${channel.name}** (${order.orderNumber}).`,
+          files: [
+            new AttachmentBuilder(transcriptBuffer, { name: `transcript-${channel.name}.txt` }),
+          ],
+        })
+        .catch(() => {});
+    }
+  }
+  return true;
+}
+
+async function postVouchToChannel(vouch, avatarUrl, syncBack = true) {
+  state.vouches.unshift(vouch);
+  if (state.vouches.length > 100) state.vouches = state.vouches.slice(0, 100);
+  saveLocalState();
+  if (syncBack) {
+    await bridgeRequest('/api/bot-bridge/vouch', 'POST', { vouch });
+  }
+
+  const channelId = getCfg('vouchChannelId');
+  if (!channelId || !client.isReady()) return false;
+  const guild = await getTargetGuild();
+  const ch = await guild?.channels.fetch(channelId).catch(() => null);
+  if (!ch || !ch.isTextBased()) return false;
+
+  const stars = '★'.repeat(Math.min(5, Math.max(1, vouch.rating))) + '☆'.repeat(Math.max(0, 5 - vouch.rating));
+  const buyerTag =
+    vouch.discordId && /^\d{15,22}$/.test(vouch.discordId)
+      ? `<@${vouch.discordId}>`
+      : `**${vouch.authorName}**`;
+
+  const container = new ContainerBuilder().setAccentColor(0x10b981);
+  const content = [
+    `### Verified Buyer Vouch · ${stars} (${vouch.rating}/5)`,
+    `> "${vouch.comment}"`,
+    '',
+    `**Buyer:** ${buyerTag}  ·  **Item:** ${vouch.productName}`,
+    `**Order:** \`${vouch.orderNumber}\`  ·  **Source:** \`${String(vouch.source || 'discord').toUpperCase()}\``,
+  ].join('\n');
+
+  if (avatarUrl && avatarUrl.startsWith('https://')) {
+    container.addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(content))
+        .setThumbnailAccessory(new ThumbnailBuilder().setURL(avatarUrl).setDescription(vouch.authorName))
+    );
+  } else {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(content));
+  }
+
+  await ch
+    .send({
+      components: [container],
+      flags: MessageFlags.IsComponentsV2,
+    })
+    .catch(() => {});
+  return true;
+}
+
+async function sendRestockDmAlerts(product, discordIds = []) {
+  if (!client.isReady() || !discordIds.length) return 0;
+  let sentCount = 0;
+  const uniqueIds = Array.from(new Set(discordIds.filter((id) => /^\d{15,22}$/.test(id))));
+
+  for (const discordId of uniqueIds) {
+    try {
+      const user = await client.users.fetch(discordId);
+      if (!user) continue;
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`vs_quickbuy:${product.id}`)
+          .setLabel('Open Ticket to Buy')
+          .setStyle(ButtonStyle.Primary)
+      );
+      if (WEBSITE_URL && product.slug) {
+        row.addComponents(
+          new ButtonBuilder()
+            .setLabel('View Product')
+            .setStyle(ButtonStyle.Link)
+            .setURL(`${WEBSITE_URL}/product/${product.slug}`)
+        );
+      }
+      const container = new ContainerBuilder()
+        .setAccentColor(0x7c3aed)
+        .addTextDisplayComponents(
+          new TextDisplayBuilder().setContent(
+            [
+              `# Wishlist Restock Alert — ${product.name}`,
+              'Good news! An item on your **VortexShop Wishlist** just came back in stock.',
+              `**Price:** **${formatCents(product.priceCents)}**  ·  **Stock Available:** \`${product.stock}\``,
+            ].join('\n')
+          )
+        )
+        .addActionRowComponents(row);
+
+      await user.send({ components: [container], flags: MessageFlags.IsComponentsV2 });
+      sentCount += 1;
+    } catch {
+      // DMs disabled
+    }
+  }
+  return sentCount;
+}
+
+async function grantBuyerVipRoles(order) {
+  if (!client.isReady() || !order) return;
+  const discordId = String(order.discordId || '').trim();
+  if (!/^\d{15,22}$/.test(discordId)) return;
+
+  const vipRoleId = getCfg('vipRoleId');
+  const bigRoleId = getCfg('bigSpenderRoleId');
+  if (!vipRoleId && !bigRoleId) return;
+
+  const guild = await getTargetGuild();
+  const member = await guild?.members.fetch(discordId).catch(() => null);
+  if (!member) return;
+
+  const completedOrders = Object.values(state.orders).filter(
+    (o) => o.discordId === discordId && o.status === 'COMPLETED'
+  );
+  const totalSpendCents = completedOrders.reduce((s, o) => s + (Number(o.totalCents) || 0), 0);
+  const minSpend = getCfgNum('bigSpenderMinCents', BIG_SPENDER_MIN_CENTS);
+
+  if (vipRoleId && completedOrders.length >= 1 && !member.roles.cache.has(vipRoleId)) {
+    await member.roles.add(vipRoleId, 'VortexShop Verified Buyer auto-role').catch(() => {});
+  }
+  if (bigRoleId && totalSpendCents >= minSpend && !member.roles.cache.has(bigRoleId)) {
+    await member.roles.add(bigRoleId, 'VortexShop Big Spender VIP auto-role').catch(() => {});
+  }
+}
+
+async function postPromoDropAlert({ title, message, promoCode, product, channelId }) {
+  if (!client.isReady()) return false;
+  const targetChannelId = channelId || getCfg('promoDropChannelId');
+  if (!targetChannelId) return false;
+  const guild = await getTargetGuild();
+  const ch = await guild?.channels.fetch(targetChannelId).catch(() => null);
+  if (!ch || !ch.isTextBased()) return false;
+
+  const container = new ContainerBuilder().setAccentColor(0xec4899);
+  const lines = [
+    `# ${title}`,
+    ...(message ? [message] : []),
+    ...(promoCode ? [`**Promo Code:** \`${promoCode}\``] : []),
+    ...(product
+      ? [`**Featured Item:** **${product.name}** — **${formatCents(product.priceCents)}** (${product.stock} in stock)`]
+      : []),
+  ];
+
+  const media = product?.primaryImageUrl
+    ? await prepareDiscordMedia(product.primaryImageUrl, `drop_${String(product.id).slice(0, 12)}`)
+    : null;
+  if (media) {
+    container.addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')))
+        .setThumbnailAccessory(new ThumbnailBuilder().setURL(media.url).setDescription(title))
+    );
+  } else {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')));
+  }
+
+  const row = new ActionRowBuilder().addComponents(
+    product
+      ? new ButtonBuilder()
+          .setCustomId(`vs_quickbuy:${product.id}`)
+          .setLabel('Buy Now')
+          .setStyle(ButtonStyle.Primary)
+      : new ButtonBuilder()
+          .setCustomId('vs_support:STOCK_PREVIEW')
+          .setLabel('Browse Live Stock')
+          .setStyle(ButtonStyle.Primary)
+  );
+  if (WEBSITE_URL) {
+    row.addComponents(
+      new ButtonBuilder().setLabel('Open VortexShop').setStyle(ButtonStyle.Link).setURL(WEBSITE_URL)
+    );
+  }
+  container.addActionRowComponents(row);
+
+  await ch
+    .send({
+      components: [container],
+      files: media?.file ? [media.file] : undefined,
+      flags: MessageFlags.IsComponentsV2,
+    })
+    .catch(() => {});
+  return true;
+}
+
+function buildGiveawayContainer(gw) {
+  const endsUnix = Math.floor(new Date(gw.endsAt).getTime() / 1000);
+  const ended = gw.status === 'ENDED';
+  const winnerLine =
+    ended && gw.winners.length > 0
+      ? `**Winner(s):** ${gw.winners.map((w) => `<@${w}>`).join(', ')}`
+      : ended
+        ? '**Winner(s):** No entries submitted'
+        : `**Ends:** <t:${endsUnix}:R> (<t:${endsUnix}:t>)`;
+
+  const container = new ContainerBuilder()
+    .setAccentColor(ended ? 0x64748b : 0x7c3aed)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        [
+          ended ? `# Giveaway Ended — ${gw.prize}` : `# VortexShop Giveaway — ${gw.prize}`,
+          `**Winners:** \`${gw.winnerCount}\`  ·  **Entries:** \`${gw.entries.length}\``,
+          `**Hosted by:** ${gw.hostDiscordId ? `<@${gw.hostDiscordId}>` : gw.hostName}`,
+          winnerLine,
+        ].join('\n')
+      )
+    );
+
+  if (!ended) {
+    container.addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`vs_giveaway:JOIN:${gw.id}`)
+          .setLabel(`Enter Giveaway (${gw.entries.length})`)
+          .setStyle(ButtonStyle.Success)
+      )
+    );
+  }
+  return container;
+}
+
+async function startGiveaway({ prize, durationMinutes, winnerCount, channelId, hostDiscordId, hostName }) {
+  if (!client.isReady()) return null;
+  const targetChannelId = channelId || getCfg('promoDropChannelId') || getCfg('supportChannelId');
+  if (!targetChannelId) return null;
+  const guild = await getTargetGuild();
+  const ch = await guild?.channels.fetch(targetChannelId).catch(() => null);
+  if (!ch || !ch.isTextBased()) return null;
+
+  const now = Date.now();
+  const gw = {
+    id: `gw_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    guildId: guild.id,
+    channelId: ch.id,
+    prize,
+    winnerCount: Math.min(10, Math.max(1, winnerCount || 1)),
+    endsAt: new Date(now + Math.max(1, durationMinutes) * 60_000).toISOString(),
+    hostDiscordId,
+    hostName,
+    entries: [],
+    winners: [],
+    status: 'ACTIVE',
+    createdAt: new Date(now).toISOString(),
+  };
+
+  const msg = await ch
+    .send({
+      components: [buildGiveawayContainer(gw)],
+      flags: MessageFlags.IsComponentsV2,
+    })
+    .catch(() => null);
+  if (!msg) return null;
+
+  gw.messageId = msg.id;
+  state.giveaways.unshift(gw);
+  saveLocalState();
+  return gw;
+}
+
+function buildFlashSaleContainer(sale) {
+  const endsUnix = Math.floor(new Date(sale.endsAt).getTime() / 1000);
+  const ended = sale.status === 'ENDED';
+  const container = new ContainerBuilder()
+    .setAccentColor(ended ? 0x64748b : 0xef4444)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        [
+          ended
+            ? `# Flash Sale Ended — ${sale.productName}`
+            : `# FLASH SALE (${sale.discountPercent}% OFF) — ${sale.productName}`,
+          `**Flash Price:** **${formatCents(sale.flashPriceCents)}** ~~${formatCents(sale.originalPriceCents)}~~`,
+          ended
+            ? `**Total Claimed:** \`${sale.claimedCount}\``
+            : `**Ends:** <t:${endsUnix}:R>  ·  **Claimed:** \`${sale.claimedCount}\``,
+        ].join('\n')
+      )
+    );
+
+  if (!ended) {
+    container.addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`vs_flashsale:CLAIM:${sale.id}`)
+          .setLabel(`Claim Flash Deal (${formatCents(sale.flashPriceCents)})`)
+          .setStyle(ButtonStyle.Danger)
+      )
+    );
+  }
+  return container;
+}
+
+async function startFlashSale({ product, discountPercent, durationMinutes, channelId }) {
+  if (!client.isReady()) return null;
+  const targetChannelId = channelId || getCfg('promoDropChannelId') || getCfg('supportChannelId');
+  if (!targetChannelId) return null;
+  const guild = await getTargetGuild();
+  const ch = await guild?.channels.fetch(targetChannelId).catch(() => null);
+  if (!ch || !ch.isTextBased()) return null;
+
+  const pct = Math.min(90, Math.max(5, discountPercent));
+  const flashPrice = Math.max(50, Math.round(product.priceCents * (1 - pct / 100)));
+  const now = Date.now();
+  const sale = {
+    id: `fs_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    guildId: guild.id,
+    channelId: ch.id,
+    productId: product.id,
+    productName: product.name,
+    imageUrl: product.primaryImageUrl,
+    originalPriceCents: product.priceCents,
+    flashPriceCents: flashPrice,
+    discountPercent: pct,
+    endsAt: new Date(now + Math.max(1, durationMinutes) * 60_000).toISOString(),
+    claimedCount: 0,
+    status: 'ACTIVE',
+    createdAt: new Date(now).toISOString(),
+  };
+
+  const msg = await ch
+    .send({
+      components: [buildFlashSaleContainer(sale)],
+      flags: MessageFlags.IsComponentsV2,
+    })
+    .catch(() => null);
+  if (!msg) return null;
+
+  sale.messageId = msg.id;
+  state.flashSales.unshift(sale);
+  saveLocalState();
+  return sale;
+}
+
 async function dispatchCompletionReceipts({
   guild,
   order,
@@ -1713,6 +2600,9 @@ async function dispatchCompletionReceipts({
     actorName,
   });
 
+  await notifyItemSold(order, appliedSales, actorName).catch(() => {});
+  await grantBuyerVipRoles(order).catch(() => {});
+
   return {
     ticketSent,
     notificationSent,
@@ -1737,9 +2627,10 @@ async function createSupportTicketChannel(discordUserId, username) {
       ],
     },
   ];
-  if (STAFF_ROLE_ID) {
+  const staffRoleId = getCfg('staffRoleId');
+  if (staffRoleId) {
     overwrites.push({
-      id: STAFF_ROLE_ID,
+      id: staffRoleId,
       allow: [
         PermissionFlagsBits.ViewChannel,
         PermissionFlagsBits.SendMessages,
@@ -1752,7 +2643,7 @@ async function createSupportTicketChannel(discordUserId, username) {
   const channel = await guild.channels.create({
     name: `ticket-support-${cleanName}`,
     type: ChannelType.GuildText,
-    parent: TICKET_CATEGORY_ID || undefined,
+    parent: getCfg('ticketCategoryId') || undefined,
     permissionOverwrites: overwrites,
   });
 
@@ -1787,13 +2678,131 @@ async function createSupportTicketChannel(discordUserId, username) {
     components: [v2Welcome],
     flags: MessageFlags.IsComponentsV2,
   });
+  state.ticketActivity[channel.id] = {
+    channelId: channel.id,
+    buyerDiscordId: discordUserId,
+    lastMessageAt: new Date().toISOString(),
+  };
+  saveLocalState();
   return channel;
 }
 
 // ============================================================================
-// WEBSITE SYNC POLLER
+// WEBSITE SYNC POLLER & BACKGROUND AUTOMATIONS
 // ============================================================================
 let syncBusy = false;
+let lastIdleCheckAt = 0;
+
+async function processBridgeEvents(events = []) {
+  if (!events.length || !client.isReady()) return;
+  const processedIds = [];
+  for (const evt of events) {
+    try {
+      const p = evt.payload || {};
+      if (evt.type === 'STOCK_ADDED' && Array.isArray(p.entries)) {
+        await notifyStockAdded(p.entries);
+      } else if (evt.type === 'ITEM_SOLD' && p.order) {
+        await notifyItemSold(p.order, p.appliedSales || [], p.actorName || 'Website Staff');
+        await grantBuyerVipRoles(p.order);
+      } else if (evt.type === 'RESTOCK_ALERT' && p.product && Array.isArray(p.discordIds)) {
+        await sendRestockDmAlerts(p.product, p.discordIds);
+      } else if (evt.type === 'VOUCH_POST' && p.vouch) {
+        await postVouchToChannel(p.vouch, undefined, false);
+      } else if (evt.type === 'PROMO_DROP' && p.title) {
+        await postPromoDropAlert(p);
+      }
+      processedIds.push(evt.id);
+    } catch (err) {
+      console.warn('[VortexBot] Bridge event warning:', err?.message || err);
+    }
+  }
+  if (processedIds.length > 0) {
+    await bridgeRequest('/api/bot-bridge/ack-events', 'POST', { eventIds: processedIds });
+  }
+}
+
+async function runBotBackgroundTasks() {
+  if (!client.isReady()) return;
+  const now = Date.now();
+  let changed = false;
+
+  for (const gw of state.giveaways) {
+    if (gw.status !== 'ACTIVE' || now < new Date(gw.endsAt).getTime()) continue;
+    const pool = [...gw.entries];
+    const winners = [];
+    while (pool.length > 0 && winners.length < gw.winnerCount) {
+      const idx = Math.floor(Math.random() * pool.length);
+      winners.push(pool.splice(idx, 1)[0]);
+    }
+    gw.winners = winners;
+    gw.status = 'ENDED';
+    changed = true;
+
+    const ch = await client.channels.fetch(gw.channelId).catch(() => null);
+    if (ch && ch.isTextBased()) {
+      if (gw.messageId) {
+        const msg = await ch.messages.fetch(gw.messageId).catch(() => null);
+        if (msg) {
+          await msg.edit({ components: [buildGiveawayContainer(gw)], flags: MessageFlags.IsComponentsV2 }).catch(() => {});
+        }
+      }
+      await ch
+        .send(
+          winners.length > 0
+            ? `Congratulations ${winners.map((w) => `<@${w}>`).join(', ')}! You won **${gw.prize}**!`
+            : `Giveaway for **${gw.prize}** ended with no participants.`
+        )
+        .catch(() => {});
+    }
+  }
+
+  for (const sale of state.flashSales) {
+    if (sale.status !== 'ACTIVE' || now < new Date(sale.endsAt).getTime()) continue;
+    sale.status = 'ENDED';
+    changed = true;
+    const ch = await client.channels.fetch(sale.channelId).catch(() => null);
+    if (ch && sale.messageId) {
+      const msg = await ch.messages.fetch(sale.messageId).catch(() => null);
+      if (msg) {
+        await msg.edit({ components: [buildFlashSaleContainer(sale)], flags: MessageFlags.IsComponentsV2 }).catch(() => {});
+      }
+    }
+  }
+
+  const idleHours = getCfgNum('idleTicketReminderHours', IDLE_TICKET_REMINDER_HOURS);
+  if (idleHours > 0 && now - lastIdleCheckAt >= 5 * 60_000) {
+    lastIdleCheckAt = now;
+    const idleMs = idleHours * 3600_000;
+    const staffRoleId = getCfg('staffRoleId');
+    for (const order of Object.values(state.orders)) {
+      if (order.ticketStatus !== 'OPEN' || !order.discordChannelId) continue;
+      const act = state.ticketActivity[order.discordChannelId] || {
+        channelId: order.discordChannelId,
+        orderNumber: order.orderNumber,
+        buyerDiscordId: order.discordId,
+        lastMessageAt: order.updatedAt || order.createdAt,
+      };
+      const lastActivity = new Date(act.lastMessageAt).getTime();
+      const lastReminded = act.lastRemindedAt ? new Date(act.lastRemindedAt).getTime() : 0;
+      if (now - lastActivity < idleMs) continue;
+      if (lastReminded && now - lastReminded < idleMs) continue;
+
+      const ch = await client.channels.fetch(order.discordChannelId).catch(() => null);
+      if (ch && ch.isTextBased()) {
+        const buyerPing = /^\d{15,22}$/.test(String(order.discordId || '')) ? `<@${order.discordId}>` : 'Buyer';
+        const staffPing = staffRoleId ? `<@&${staffRoleId}>` : 'Staff';
+        await ch
+          .send(`Friendly reminder: ${buyerPing} / ${staffPing} — this ticket has had no new messages for **${idleHours}+ hours**. Reply to proceed or run \`${COMMAND_PREFIX}close\` if finished.`)
+          .catch(() => {});
+        act.lastRemindedAt = new Date(now).toISOString();
+        state.ticketActivity[order.discordChannelId] = act;
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) saveLocalState();
+}
 
 async function syncWithWebsite() {
   if (syncBusy || !WEBSITE_URL || !VORTEX_BRIDGE_SECRET) return;
@@ -1804,6 +2813,12 @@ async function syncWithWebsite() {
 
     if (Array.isArray(data.categories)) state.categories = data.categories;
     if (Array.isArray(data.products)) state.products = data.products;
+    if (data.discordConfig && typeof data.discordConfig === 'object') {
+      state.remoteConfig = data.discordConfig;
+    }
+    if (Array.isArray(data.userProfiles)) {
+      state.userProfiles = data.userProfiles;
+    }
 
     const newlyCompletedOrders = [];
     if (Array.isArray(data.orders)) {
@@ -1815,7 +2830,6 @@ async function syncWithWebsite() {
           if (prev && prev.status !== 'COMPLETED') {
             newlyCompletedOrders.push(ord);
           } else if (!hadExistingOrders) {
-            // Seed historical completed orders on initial boot so old receipts aren't re-sent
             state.dispatchedReceipts.add(ord.orderNumber);
           }
         }
@@ -1840,6 +2854,10 @@ async function syncWithWebsite() {
           postToTicketChannel: true,
         });
       }
+    }
+
+    if (Array.isArray(data.botEvents) && data.botEvents.length > 0 && client.isReady()) {
+      await processBridgeEvents(data.botEvents);
     }
 
     saveLocalState();
@@ -1874,11 +2892,26 @@ activeClient.once('clientReady', async () => {
 
   await syncWithWebsite();
   setInterval(syncWithWebsite, SYNC_INTERVAL_MS);
+  setInterval(runBotBackgroundTasks, 15_000);
 });
 
 activeClient.on('messageCreate', async (message) => {
   try {
     if (!message.guild || message.author.bot) return;
+
+    if (message.channel?.name?.startsWith('ticket-')) {
+      const linkedOrder = Object.values(state.orders).find(
+        (o) => o.discordChannelId === message.channelId
+      );
+      state.ticketActivity[message.channelId] = {
+        channelId: message.channelId,
+        orderNumber: linkedOrder?.orderNumber,
+        buyerDiscordId: linkedOrder?.discordId || state.ticketActivity[message.channelId]?.buyerDiscordId,
+        lastMessageAt: new Date().toISOString(),
+      };
+      saveLocalState();
+    }
+
     if (!message.content || !message.content.startsWith(COMMAND_PREFIX)) return;
 
     const rawBody = message.content.slice(COMMAND_PREFIX.length).trim();
@@ -1900,11 +2933,14 @@ activeClient.on('messageCreate', async (message) => {
               `• \`${COMMAND_PREFIX}ticket <item>\` — Open a private purchase ticket & auto-track an item`,
               `• \`${COMMAND_PREFIX}track <item>\` — Post a V2 item card with price, stock, image & Buy button`,
               `• \`${COMMAND_PREFIX}stock [query]\` — Browse live inventory with instant Buy buttons`,
-              `• \`${COMMAND_PREFIX}order <order_id>\` — Inspect order status & items`,
-              `• \`${COMMAND_PREFIX}close\` — Close the active ticket channel`,
-              `• \`${COMMAND_PREFIX}setup\` *(Staff)* — Deploy the Components V2 ticket & storefront panel`,
-              `• \`${COMMAND_PREFIX}addstaff @user\` / \`${COMMAND_PREFIX}remove @user\` *(Staff)* — Manage ticket members`,
-              `• \`${COMMAND_PREFIX}status\` *(Staff)* — View bot connection & catalog sync telemetry`,
+              `• \`${COMMAND_PREFIX}order <order_id>\` / \`${COMMAND_PREFIX}myorders\` — Check order details or history`,
+              `• \`${COMMAND_PREFIX}points\` — View your loyalty points, buyer tier & referral code`,
+              `• \`${COMMAND_PREFIX}vouch [1-5] <review>\` — Post a verified buyer review to #vouches`,
+              `• \`${COMMAND_PREFIX}close\` — Save chat transcript & close the active ticket channel`,
+              `• \`${COMMAND_PREFIX}setup\` / \`${COMMAND_PREFIX}setup-stock [#added #sold]\` *(Staff)* — Panels & stock channels`,
+              `• \`${COMMAND_PREFIX}drop <title | msg | CODE>\` *(Staff)* — Post promo drop alert`,
+              `• \`${COMMAND_PREFIX}giveaway [mins] [winners] <prize>\` / \`${COMMAND_PREFIX}flashsale <pct> <mins> <item>\` *(Staff)*`,
+              `• \`${COMMAND_PREFIX}addstaff @user\` / \`${COMMAND_PREFIX}remove @user\` / \`${COMMAND_PREFIX}status\` *(Staff)*`,
             ].join('\n')
           )
         );
@@ -1915,6 +2951,55 @@ activeClient.on('messageCreate', async (message) => {
     if (cmd === 'stock') {
       const container = buildV2StockPreviewContainer(restArgs);
       await message.reply({ components: [container], flags: MessageFlags.IsComponentsV2 });
+      return;
+    }
+
+    if (cmd === 'myorders') {
+      const container = buildMyOrdersContainer(message.author.id, message.author.username);
+      await message.reply({ components: [container], flags: MessageFlags.IsComponentsV2 });
+      return;
+    }
+
+    if (cmd === 'points') {
+      const container = buildPointsContainer(message.author.id, message.author.username);
+      await message.reply({ components: [container], flags: MessageFlags.IsComponentsV2 });
+      return;
+    }
+
+    if (cmd === 'vouch') {
+      if (!restArgs) {
+        await message.reply(`Usage: \`${COMMAND_PREFIX}vouch 5 Fast delivery and great support!\``);
+        return;
+      }
+      let rating = 5;
+      let commentText = restArgs;
+      const ratingMatch = restArgs.match(/^([1-5])\s+([\s\S]+)$/);
+      if (ratingMatch) {
+        rating = parseInt(ratingMatch[1], 10);
+        commentText = ratingMatch[2].trim();
+      }
+      const userOrders = Object.values(state.orders)
+        .filter((o) => o.discordId === message.author.id && o.status === 'COMPLETED')
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      const latestOrder = userOrders[0];
+      const vouch = {
+        id: `vch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        orderNumber: latestOrder?.orderNumber || 'VERIFIED',
+        productId: latestOrder?.items?.[0]?.productId || 'general',
+        productName: latestOrder?.items?.[0]?.productName || 'VortexShop Item',
+        discordId: message.author.id,
+        authorName: message.author.username,
+        rating,
+        comment: commentText.slice(0, 500),
+        source: 'discord',
+        createdAt: new Date().toISOString(),
+      };
+      const posted = await postVouchToChannel(vouch, message.author.displayAvatarURL({ extension: 'png', size: 128 }), true);
+      await message.reply(
+        posted
+          ? `Thank you! Your ${rating}/5 vouch was posted to <#${getCfg('vouchChannelId')}>.`
+          : 'Thank you! Your vouch was recorded (set VOUCH_CHANNEL_ID to auto-post to #vouches).'
+      );
       return;
     }
 
@@ -2041,16 +3126,156 @@ activeClient.on('messageCreate', async (message) => {
           note: `Closed via ${COMMAND_PREFIX}close command`,
         });
       }
-      await message.reply('Closing ticket channel in 3 seconds...');
+      await archiveTicketTranscript(ch, order || null, message.author.username).catch(() => {});
+      await message.reply('Transcript archived. Closing ticket channel in 3 seconds...');
       setTimeout(() => ch.delete('Ticket closed via $close').catch(() => {}), 3000);
       return;
     }
 
     // Staff-only prefix commands below
-    if (!['setup', 'status', 'addstaff', 'remove', 'complete'].includes(cmd)) return;
+    if (
+      ![
+        'setup',
+        'setup-stock',
+        'status',
+        'addstaff',
+        'remove',
+        'complete',
+        'drop',
+        'giveaway',
+        'flashsale',
+      ].includes(cmd)
+    ) {
+      return;
+    }
 
     if (!isStaffMember(message.member)) {
       await message.reply('Restricted: Only authorized VortexShop staff can run this command.');
+      return;
+    }
+
+    if (cmd === 'setup-stock') {
+      const mentioned = Array.from(message.mentions.channels.values()).filter((c) => c.isTextBased?.());
+      const rawIds = parts
+        .slice(1)
+        .map((token) => token.replace(/[^0-9]/g, ''))
+        .filter((id) => /^\d{15,22}$/.test(id));
+      const addedId = mentioned[0]?.id || rawIds[0] || '';
+      const soldId = mentioned[1]?.id || rawIds[1] || '';
+
+      if (!addedId && !soldId) {
+        await message.reply({
+          components: [buildSetupStockInteractiveMessage()],
+          flags: MessageFlags.IsComponentsV2,
+        });
+        return;
+      }
+
+      const patch = {};
+      if (addedId) {
+        state.dynamicConfig.stockAddedChannelId = addedId;
+        patch.stockAddedChannelId = addedId;
+      }
+      if (soldId) {
+        state.dynamicConfig.soldLogChannelId = soldId;
+        patch.soldLogChannelId = soldId;
+      }
+      saveLocalState();
+      await bridgeRequest('/api/bot-bridge/config', 'POST', patch);
+      await message.reply(
+        `Saved stock announcement routing — **Stock Added:** ${
+          getCfg('stockAddedChannelId') ? `<#${getCfg('stockAddedChannelId')}>` : '`Unchanged`'
+        } · **Sold Items:** ${
+          getCfg('soldLogChannelId') ? `<#${getCfg('soldLogChannelId')}>` : '`Unchanged`'
+        }.`
+      );
+      return;
+    }
+
+    if (cmd === 'drop') {
+      if (!restArgs) {
+        await message.reply(`Usage: \`${COMMAND_PREFIX}drop <title> | [message] | [PROMO_CODE] | [item name]\``);
+        return;
+      }
+      const segs = restArgs.split('|').map((s) => s.trim());
+      const title = segs[0] || 'VortexShop Promo Drop';
+      const bodyMsg = segs[1] || undefined;
+      const promoCode = segs[2] ? segs[2].toUpperCase() : undefined;
+      const itemQuery = segs[3] || '';
+      const product = itemQuery ? findBestCatalogProduct(itemQuery) : undefined;
+      const ok = await postPromoDropAlert({ title, message: bodyMsg, promoCode, product });
+      await message.reply(
+        ok
+          ? `Promo drop posted to <#${getCfg('promoDropChannelId')}>.`
+          : 'Could not send promo drop. Set PROMO_DROP_CHANNEL_ID or configure it on the Admin Dashboard.'
+      );
+      return;
+    }
+
+    if (cmd === 'giveaway') {
+      const tokens = parts.slice(1);
+      if (tokens.length === 0) {
+        await message.reply(`Usage: \`${COMMAND_PREFIX}giveaway [minutes] [winners] <prize>\``);
+        return;
+      }
+      let minutes = 60;
+      let winners = 1;
+      let idx = 0;
+      if (/^\d+$/.test(tokens[idx] || '')) {
+        minutes = Math.min(10080, Math.max(1, parseInt(tokens[idx], 10)));
+        idx += 1;
+      }
+      if (/^\d+$/.test(tokens[idx] || '') && tokens.length > idx + 1) {
+        winners = Math.min(10, Math.max(1, parseInt(tokens[idx], 10)));
+        idx += 1;
+      }
+      const prize = tokens.slice(idx).join(' ').trim();
+      if (!prize) {
+        await message.reply(`Usage: \`${COMMAND_PREFIX}giveaway [minutes] [winners] <prize>\``);
+        return;
+      }
+      const gw = await startGiveaway({
+        prize,
+        durationMinutes: minutes,
+        winnerCount: winners,
+        channelId: message.channelId,
+        hostDiscordId: message.author.id,
+        hostName: message.author.username,
+      });
+      if (!gw) {
+        await message.reply('Failed to start giveaway in this channel.');
+      }
+      return;
+    }
+
+    if (cmd === 'flashsale') {
+      const tokens = parts.slice(1);
+      const pct = parseInt(tokens[0] || '', 10);
+      if (!Number.isFinite(pct) || pct < 5 || pct > 90 || tokens.length < 2) {
+        await message.reply(`Usage: \`${COMMAND_PREFIX}flashsale <discount_percent> [minutes] <item>\``);
+        return;
+      }
+      let minutes = 30;
+      let itemStart = 1;
+      if (/^\d+$/.test(tokens[1] || '') && tokens.length >= 3) {
+        minutes = Math.min(1440, Math.max(1, parseInt(tokens[1], 10)));
+        itemStart = 2;
+      }
+      const itemQuery = tokens.slice(itemStart).join(' ').trim();
+      const prod = findBestCatalogProduct(itemQuery);
+      if (!prod) {
+        await message.reply(`No active catalog product matched "${itemQuery}".`);
+        return;
+      }
+      const sale = await startFlashSale({
+        product: prod,
+        discountPercent: pct,
+        durationMinutes: minutes,
+        channelId: message.channelId,
+      });
+      if (!sale) {
+        await message.reply('Failed to launch flash sale.');
+      }
       return;
     }
 
@@ -2106,6 +3331,7 @@ activeClient.on('messageCreate', async (message) => {
               '## VortexShop Self-Hosted Bot Telemetry',
               `**Status:** \`ONLINE\` · **Prefix:** \`${COMMAND_PREFIX}\` · **Guild:** ${guild?.name || 'Unlinked'}`,
               `**Active Tickets:** \`${activeTickets}\` · **Synced Items:** \`${state.products.length}\``,
+              `**Stock Channels:** Added ${getCfg('stockAddedChannelId') ? `<#${getCfg('stockAddedChannelId')}>` : '`Not Set`'} · Sold ${getCfg('soldLogChannelId') ? `<#${getCfg('soldLogChannelId')}>` : '`Not Set`'}`,
               `**Website Bridge:** ${WEBSITE_URL ? `\`${WEBSITE_URL}\`` : '`Local Offline Mode`'}`,
             ].join('\n')
           )
@@ -2115,7 +3341,7 @@ activeClient.on('messageCreate', async (message) => {
     }
 
     if (cmd === 'setup') {
-      const targetChannelId = SUPPORT_CHANNEL_ID || message.channelId;
+      const targetChannelId = getCfg('supportChannelId') || message.channelId;
       const channel = await message.guild?.channels.fetch(targetChannelId).catch(() => null);
       if (!channel || !channel.isTextBased()) {
         await message.reply('Support channel not found. Verify SUPPORT_CHANNEL_ID or run `$setup` inside a text channel.');
@@ -2198,6 +3424,30 @@ activeClient.on('interactionCreate', async (interaction) => {
       return;
     }
 
+    if (interaction.isChannelSelectMenu()) {
+      if (interaction.customId.startsWith('vs_cfg_select:')) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        if (!isStaffInteraction(interaction)) {
+          await interaction.editReply('Only authorized VortexShop staff can change stock channel routing.');
+          return;
+        }
+        const field = interaction.customId.slice('vs_cfg_select:'.length);
+        const selectedChannelId = interaction.values[0];
+        if (!['stockAddedChannelId', 'soldLogChannelId'].includes(field) || !selectedChannelId) {
+          await interaction.editReply('Invalid channel selection.');
+          return;
+        }
+        state.dynamicConfig[field] = selectedChannelId;
+        saveLocalState();
+        await bridgeRequest('/api/bot-bridge/config', 'POST', { [field]: selectedChannelId });
+        const label = field === 'stockAddedChannelId' ? 'Stock Added Alerts' : 'Sold Items Log';
+        await interaction.editReply(
+          `**${label}** channel set to <#${selectedChannelId}> and synced with VortexShop Admin Dashboard.`
+        );
+      }
+      return;
+    }
+
     if (interaction.isChatInputCommand()) {
       const cmd = interaction.commandName;
 
@@ -2238,11 +3488,13 @@ activeClient.on('interactionCreate', async (interaction) => {
                 '• `/ticket [item]` — Open a private purchase ticket & auto-track an item',
                 '• `/track <item>` — Post a V2 item card with price, stock, image & Buy button',
                 '• `/stock [query]` — Browse live inventory with instant Buy buttons',
-                '• `/order <order_id>` — Inspect order status & items',
-                '• `/close` — Close the active ticket channel',
-                '• `/setup` *(Staff)* — Deploy the Components V2 ticket & storefront panel',
-                '• `/addstaff` / `/remove` *(Staff)* — Manage ticket participants',
-                '• `/status` *(Staff)* — View bot gateway & catalog sync telemetry',
+                '• `/order <order_id>` / `/myorders` — Inspect order details or history',
+                '• `/points` — Check loyalty points, VIP tier & referral code',
+                '• `/vouch` — Submit a verified buyer review into #vouches',
+                '• `/close` — Archive transcript and close active ticket channel',
+                '• `/setup` / `/setup-stock` *(Staff)* — Deploy panels & configure stock/sold channels',
+                '• `/drop` / `/giveaway` / `/flashsale` *(Staff)* — Announcements & timed drops',
+                '• `/addstaff` / `/remove` / `/status` *(Staff)* — Ticket members & telemetry',
               ].join('\n')
             )
           );
@@ -2261,6 +3513,67 @@ activeClient.on('interactionCreate', async (interaction) => {
           components: [container],
           flags: MessageFlags.IsComponentsV2,
         });
+        return;
+      }
+
+      if (cmd === 'myorders') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const container = buildMyOrdersContainer(interaction.user.id, interaction.user.username);
+        await interaction.editReply({
+          components: [container],
+          flags: MessageFlags.IsComponentsV2,
+        });
+        return;
+      }
+
+      if (cmd === 'points') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const container = buildPointsContainer(interaction.user.id, interaction.user.username);
+        await interaction.editReply({
+          components: [container],
+          flags: MessageFlags.IsComponentsV2,
+        });
+        return;
+      }
+
+      if (cmd === 'vouch') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const rating = interaction.options.getInteger('rating', true);
+        const comment = interaction.options.getString('comment', true).trim();
+        const requestedOrder = (interaction.options.getString('order_id') || '').trim().toUpperCase();
+        const userOrders = Object.values(state.orders)
+          .filter((o) => o.discordId === interaction.user.id && o.status === 'COMPLETED')
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        const matched = requestedOrder
+          ? userOrders.find(
+              (o) =>
+                o.orderNumber.toUpperCase() === requestedOrder ||
+                o.orderNumber.toUpperCase() === `#${requestedOrder}`
+            )
+          : userOrders[0];
+
+        const vouch = {
+          id: `vch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          orderNumber: matched?.orderNumber || requestedOrder || 'VERIFIED',
+          productId: matched?.items?.[0]?.productId || 'general',
+          productName: matched?.items?.[0]?.productName || 'VortexShop Item',
+          discordId: interaction.user.id,
+          authorName: interaction.user.username,
+          rating,
+          comment: comment.slice(0, 500),
+          source: 'discord',
+          createdAt: new Date().toISOString(),
+        };
+        const posted = await postVouchToChannel(
+          vouch,
+          interaction.user.displayAvatarURL({ extension: 'png', size: 128 }),
+          true
+        );
+        await interaction.editReply(
+          posted
+            ? `Thank you! Your ${rating}/5 review has been posted to <#${getCfg('vouchChannelId')}>.`
+            : 'Thank you! Your vouch was recorded (configure #vouches channel in Admin Dashboard to auto-post).'
+        );
         return;
       }
 
@@ -2360,16 +3673,111 @@ activeClient.on('interactionCreate', async (interaction) => {
             note: 'Closed via /close command',
           });
         }
-        await interaction.editReply('Closing ticket channel in 3 seconds...');
+        await archiveTicketTranscript(ch, order || null, interaction.user.username).catch(() => {});
+        await interaction.editReply('Transcript archived. Closing ticket channel in 3 seconds...');
         setTimeout(() => ch.delete('Ticket closed via /close').catch(() => {}), 3000);
         return;
       }
 
-      // Defer IMMEDIATELY within 3 seconds for all staff commands (/setup, /status, /addstaff, /remove)
+      // Defer IMMEDIATELY within 3 seconds for all staff commands
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
       if (!isStaffInteraction(interaction)) {
         await interaction.editReply('Restricted: Only authorized VortexShop staff can run this command.');
+        return;
+      }
+
+      if (cmd === 'setup-stock') {
+        const addedCh = interaction.options.getChannel('stock_added');
+        const soldCh = interaction.options.getChannel('sold_items');
+        if (!addedCh && !soldCh) {
+          await interaction.editReply({
+            components: [buildSetupStockInteractiveMessage()],
+            flags: MessageFlags.IsComponentsV2,
+          });
+          return;
+        }
+        const patch = {};
+        if (addedCh) {
+          state.dynamicConfig.stockAddedChannelId = addedCh.id;
+          patch.stockAddedChannelId = addedCh.id;
+        }
+        if (soldCh) {
+          state.dynamicConfig.soldLogChannelId = soldCh.id;
+          patch.soldLogChannelId = soldCh.id;
+        }
+        saveLocalState();
+        await bridgeRequest('/api/bot-bridge/config', 'POST', patch);
+        await interaction.editReply(
+          `Saved stock routing — **Stock Added:** ${
+            getCfg('stockAddedChannelId') ? `<#${getCfg('stockAddedChannelId')}>` : '`Unchanged`'
+          } · **Sold Items:** ${
+            getCfg('soldLogChannelId') ? `<#${getCfg('soldLogChannelId')}>` : '`Unchanged`'
+          }.`
+        );
+        return;
+      }
+
+      if (cmd === 'drop') {
+        const title = interaction.options.getString('title', true).trim();
+        const msgText = (interaction.options.getString('message') || '').trim();
+        const promoCode = (interaction.options.getString('promo_code') || '').trim().toUpperCase();
+        const itemQuery = (interaction.options.getString('item') || '').trim();
+        const product = itemQuery ? findBestCatalogProduct(itemQuery) : undefined;
+        const ok = await postPromoDropAlert({
+          title,
+          message: msgText || undefined,
+          promoCode: promoCode || undefined,
+          product,
+        });
+        await interaction.editReply(
+          ok
+            ? `Promo drop published in <#${getCfg('promoDropChannelId')}>.`
+            : 'Failed to post drop. Set Promo Drops Channel ID on the Admin Dashboard first.'
+        );
+        return;
+      }
+
+      if (cmd === 'giveaway') {
+        const prize = interaction.options.getString('prize', true).trim();
+        const minutes = interaction.options.getInteger('minutes') ?? 60;
+        const winners = interaction.options.getInteger('winners') ?? 1;
+        const gw = await startGiveaway({
+          prize,
+          durationMinutes: minutes,
+          winnerCount: winners,
+          channelId: interaction.channelId,
+          hostDiscordId: interaction.user.id,
+          hostName: interaction.user.username,
+        });
+        await interaction.editReply(
+          gw
+            ? `Giveaway started in <#${gw.channelId}> for **${prize}** (${minutes}m, ${winners} winner(s)).`
+            : 'Unable to start giveaway. Check bot channel permissions.'
+        );
+        return;
+      }
+
+      if (cmd === 'flashsale') {
+        const itemQuery = interaction.options.getString('item', true).trim();
+        const discountPercent = interaction.options.getInteger('discount_percent', true);
+        const minutes = interaction.options.getInteger('minutes') ?? 30;
+        const product = findBestCatalogProduct(itemQuery);
+        if (!product) {
+          await interaction.editReply(`No catalog product matched "${itemQuery}".`);
+          return;
+        }
+        const sale = await startFlashSale({
+          product,
+          discountPercent,
+          durationMinutes: minutes,
+          channelId: interaction.channelId,
+        });
+        await interaction.editReply(
+          sale
+            ? `Flash sale launched in <#${sale.channelId}>: **${product.name}** at **${discountPercent}% OFF** (${formatCents(sale.flashPriceCents)}) for ${minutes}m.`
+            : 'Failed to launch flash sale.'
+        );
         return;
       }
 
@@ -2384,6 +3792,7 @@ activeClient.on('interactionCreate', async (interaction) => {
                 '## VortexShop Self-Hosted Bot Telemetry',
                 `**Status:** \`ONLINE\` · **Guild:** ${guild?.name || 'Unlinked'}`,
                 `**Active Tickets:** \`${activeTickets}\` · **Synced Items:** \`${state.products.length}\``,
+                `**Stock Channels:** Added ${getCfg('stockAddedChannelId') ? `<#${getCfg('stockAddedChannelId')}>` : '`Not Set`'} · Sold ${getCfg('soldLogChannelId') ? `<#${getCfg('soldLogChannelId')}>` : '`Not Set`'}`,
                 `**Website Bridge:** ${WEBSITE_URL ? `\`${WEBSITE_URL}\`` : '`Local Offline Mode`'}`,
               ].join('\n')
             )
@@ -2396,7 +3805,7 @@ activeClient.on('interactionCreate', async (interaction) => {
       }
 
       if (cmd === 'setup') {
-        const targetChannelId = SUPPORT_CHANNEL_ID || interaction.channelId;
+        const targetChannelId = getCfg('supportChannelId') || interaction.channelId;
         const channel = await interaction.guild?.channels.fetch(targetChannelId).catch(() => null);
         if (!channel || !channel.isTextBased()) {
           await interaction.editReply(
@@ -2501,6 +3910,39 @@ activeClient.on('interactionCreate', async (interaction) => {
         return;
       }
 
+      if (interaction.customId.startsWith('vs_modal:VOUCH:')) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const orderNumber = interaction.customId.slice('vs_modal:VOUCH:'.length) || 'VERIFIED';
+        const rawRating = parseInt(interaction.fields.getTextInputValue('rating').trim() || '5', 10);
+        const rating = Number.isFinite(rawRating) ? Math.min(5, Math.max(1, rawRating)) : 5;
+        const productInput = interaction.fields.getTextInputValue('product_name').trim();
+        const comment = interaction.fields.getTextInputValue('comment').trim();
+        const matchedOrder = state.orders[orderNumber];
+        const vouch = {
+          id: `vch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          orderNumber,
+          productId: matchedOrder?.items?.[0]?.productId || 'general',
+          productName: productInput || matchedOrder?.items?.[0]?.productName || 'VortexShop Item',
+          discordId: interaction.user.id,
+          authorName: interaction.user.username,
+          rating,
+          comment: comment.slice(0, 500),
+          source: 'discord',
+          createdAt: new Date().toISOString(),
+        };
+        const posted = await postVouchToChannel(
+          vouch,
+          interaction.user.displayAvatarURL({ extension: 'png', size: 128 }),
+          true
+        );
+        await interaction.editReply(
+          posted
+            ? `Thank you! Your ${rating}/5 review was posted in <#${getCfg('vouchChannelId')}>.`
+            : 'Thank you! Your vouch was recorded in VortexShop.'
+        );
+        return;
+      }
+
       if (interaction.customId.startsWith('vs_modal:TRACK_ITEM:')) {
         await interaction.deferReply();
         const itemName = interaction.fields.getTextInputValue('item_name').trim();
@@ -2536,6 +3978,12 @@ activeClient.on('interactionCreate', async (interaction) => {
         return;
       }
 
+      if (id.startsWith('vs_vouch:OPEN:')) {
+        const orderNum = id.slice('vs_vouch:OPEN:'.length) || 'GENERAL';
+        await interaction.showModal(buildVouchModal(orderNum));
+        return;
+      }
+
       if (id.startsWith('vs_ticket:TRACK_ITEM:')) {
         const orderNum = id.split(':')[2] || '';
         await interaction.showModal(
@@ -2543,6 +3991,67 @@ activeClient.on('interactionCreate', async (interaction) => {
             `vs_modal:TRACK_ITEM:${orderNum}`,
             'Track / Add Item in Ticket'
           )
+        );
+        return;
+      }
+
+      if (id.startsWith('vs_giveaway:JOIN:')) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const gwId = id.slice('vs_giveaway:JOIN:'.length);
+        const gw = state.giveaways.find((g) => g.id === gwId);
+        if (!gw || gw.status !== 'ACTIVE' || Date.now() >= new Date(gw.endsAt).getTime()) {
+          await interaction.editReply('This giveaway has already ended.');
+          return;
+        }
+        if (gw.entries.includes(interaction.user.id)) {
+          await interaction.editReply(`You are already entered in the **${gw.prize}** giveaway!`);
+          return;
+        }
+        gw.entries.push(interaction.user.id);
+        saveLocalState();
+        await interaction.message
+          ?.edit({ components: [buildGiveawayContainer(gw)], flags: MessageFlags.IsComponentsV2 })
+          .catch(() => {});
+        await interaction.editReply(
+          `Entry confirmed for **${gw.prize}**! (${gw.entries.length} total participant${gw.entries.length === 1 ? '' : 's'}).`
+        );
+        return;
+      }
+
+      if (id.startsWith('vs_flashsale:CLAIM:')) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const saleId = id.slice('vs_flashsale:CLAIM:'.length);
+        const sale = state.flashSales.find((s) => s.id === saleId);
+        if (!sale || sale.status !== 'ACTIVE' || Date.now() >= new Date(sale.endsAt).getTime()) {
+          await interaction.editReply('This flash sale has ended.');
+          return;
+        }
+        sale.claimedCount += 1;
+        saveLocalState();
+        await interaction.message
+          ?.edit({ components: [buildFlashSaleContainer(sale)], flags: MessageFlags.IsComponentsV2 })
+          .catch(() => {});
+        const order = createOrderFromDiscordItem({
+          discordId: interaction.user.id,
+          discordUsername: interaction.user.username,
+          itemName: sale.productName,
+          productId: sale.productId,
+          quantity: 1,
+        });
+        if (order.items[0]) {
+          order.items[0].unitPriceCents = sale.flashPriceCents;
+        }
+        order.subtotalCents = sale.flashPriceCents;
+        order.totalCents = sale.flashPriceCents;
+        const result = await createPurchaseTicket(
+          order,
+          `Flash Sale (${sale.discountPercent}% OFF · ${formatCents(sale.flashPriceCents)})`,
+          true
+        );
+        await interaction.editReply(
+          result.channelId
+            ? `Flash Deal **${order.orderNumber}** claimed for **${formatCents(sale.flashPriceCents)}**! Ticket: <#${result.channelId}>`
+            : `Flash Deal **${order.orderNumber}** logged! ${result.note}`
         );
         return;
       }
@@ -2610,8 +4119,9 @@ activeClient.on('interactionCreate', async (interaction) => {
         const [, action, orderNumber] = id.split(':');
 
         if (id.startsWith('vs_ticket:CLOSE')) {
-          if (state.orders[orderNumber]) {
-            state.orders[orderNumber].ticketStatus = 'CLOSED';
+          const linkedOrder = state.orders[orderNumber] || null;
+          if (linkedOrder) {
+            linkedOrder.ticketStatus = 'CLOSED';
             saveLocalState();
           }
           await bridgeRequest('/api/bot-bridge/order-status', 'POST', {
@@ -2620,10 +4130,11 @@ activeClient.on('interactionCreate', async (interaction) => {
             actor: `Discord:${interaction.user.username}`,
             note: 'Closed via Discord ticket button',
           });
-          await interaction.editReply('Closing ticket channel in 3 seconds...');
+          await interaction.editReply('Archiving transcript & closing ticket channel in 3 seconds...');
           const ch = interaction.channel;
           if (ch) {
-            await ch.send('Ticket closed by staff. Archiving channel in 3 seconds...').catch(() => {});
+            await archiveTicketTranscript(ch, linkedOrder, interaction.user.username).catch(() => {});
+            await ch.send('Ticket closed by staff. Transcript archived — deleting channel in 3 seconds...').catch(() => {});
             setTimeout(() => ch.delete('Ticket closed by staff').catch(() => {}), 3000);
           }
           return;
@@ -2807,3 +4318,4 @@ async function startBot(withMessageContent = true) {
 }
 
 startBot(true);
+            

@@ -81,6 +81,7 @@ const state = {
   giveaways: [],
   flashSales: [],
   ticketActivity: {},
+  blacklistedDiscordIds: new Set(),
 };
 
 const ENV_DEFAULTS = {
@@ -210,89 +211,293 @@ function computeReceiptVerificationCode(orderNumber, createdAt) {
   return `VX-${(hash >>> 0).toString(36).toUpperCase().padStart(6, '0')}`;
 }
 
+function getDiscordAccountAgeDays(discordId) {
+  const clean = String(discordId || '').trim();
+  if (!/^\d{15,22}$/.test(clean)) return null;
+  try {
+    const discordEpochMs = 1420070400000n;
+    const createdMs = Number((BigInt(clean) >> 22n) + discordEpochMs);
+    if (!Number.isFinite(createdMs) || createdMs <= 0) return null;
+    return Math.max(0, Math.floor((Date.now() - createdMs) / 86_400_000));
+  } catch {
+    return null;
+  }
+}
+
 // ============================================================================
-// PURE-NODE PNG RECEIPT GENERATOR (ZERO NATIVE DEPENDENCIES)
+// PURE-NODE REALISTIC PNG RECEIPT GENERATOR (ZERO NATIVE DEPENDENCIES)
 // ============================================================================
-const RECEIPT_GLYPHS = {
-  ' ': ['00000', '00000', '00000', '00000', '00000', '00000', '00000'],
-  A: ['01110', '10001', '10001', '11111', '10001', '10001', '10001'],
-  B: ['11110', '10001', '10001', '11110', '10001', '10001', '11110'],
-  C: ['01110', '10001', '10000', '10000', '10000', '10001', '01110'],
-  D: ['11110', '10001', '10001', '10001', '10001', '10001', '11110'],
-  E: ['11111', '10000', '10000', '11110', '10000', '10000', '11111'],
-  F: ['11111', '10000', '10000', '11110', '10000', '10000', '10000'],
-  G: ['01110', '10001', '10000', '10111', '10001', '10001', '01110'],
-  H: ['10001', '10001', '10001', '11111', '10001', '10001', '10001'],
-  I: ['01110', '00100', '00100', '00100', '00100', '00100', '01110'],
-  J: ['00111', '00010', '00010', '00010', '10010', '10010', '01100'],
-  K: ['10001', '10010', '10100', '11000', '10100', '10010', '10001'],
-  L: ['10000', '10000', '10000', '10000', '10000', '10000', '11111'],
-  M: ['10001', '11011', '10101', '10101', '10001', '10001', '10001'],
-  N: ['10001', '11001', '10101', '10011', '10001', '10001', '10001'],
-  O: ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
-  P: ['11110', '10001', '10001', '11110', '10000', '10000', '10000'],
-  Q: ['01110', '10001', '10001', '10001', '10101', '10010', '01101'],
-  R: ['11110', '10001', '10001', '11110', '10100', '10010', '10001'],
-  S: ['01111', '10000', '10000', '01110', '00001', '00001', '11110'],
-  T: ['11111', '00100', '00100', '00100', '00100', '00100', '00100'],
-  U: ['10001', '10001', '10001', '10001', '10001', '10001', '01110'],
-  V: ['10001', '10001', '10001', '10001', '10001', '01010', '00100'],
-  W: ['10001', '10001', '10001', '10101', '10101', '11011', '10001'],
-  X: ['10001', '10001', '01010', '00100', '01010', '10001', '10001'],
-  Y: ['10001', '10001', '01010', '00100', '00100', '00100', '00100'],
-  Z: ['11111', '00001', '00010', '00100', '01000', '10000', '11111'],
-  a: ['00000', '00000', '01110', '00001', '01111', '10001', '01111'],
-  b: ['10000', '10000', '11110', '10001', '10001', '10001', '11110'],
-  c: ['00000', '00000', '01110', '10000', '10000', '10001', '01110'],
-  d: ['00001', '00001', '01111', '10001', '10001', '10001', '01111'],
-  e: ['00000', '00000', '01110', '10001', '11111', '10000', '01110'],
-  f: ['00110', '01001', '01000', '11100', '01000', '01000', '01000'],
-  g: ['00000', '00000', '01111', '10001', '01111', '00001', '01110'],
-  h: ['10000', '10000', '10110', '11001', '10001', '10001', '10001'],
-  i: ['00100', '00000', '01100', '00100', '00100', '00100', '01110'],
-  j: ['00010', '00000', '00110', '00010', '00010', '10010', '01100'],
-  k: ['10000', '10000', '10010', '10100', '11000', '10100', '10010'],
-  l: ['01100', '00100', '00100', '00100', '00100', '00100', '01110'],
-  m: ['00000', '00000', '11010', '10101', '10101', '10001', '10001'],
-  n: ['00000', '00000', '11110', '10001', '10001', '10001', '10001'],
-  o: ['00000', '00000', '01110', '10001', '10001', '10001', '01110'],
-  p: ['00000', '00000', '11110', '10001', '11110', '10000', '10000'],
-  q: ['00000', '00000', '01111', '10001', '01111', '00001', '00001'],
-  r: ['00000', '00000', '10110', '11001', '10000', '10000', '10000'],
-  s: ['00000', '00000', '01111', '10000', '01110', '00001', '11110'],
-  t: ['01000', '01000', '11100', '01000', '01000', '01001', '00110'],
-  u: ['00000', '00000', '10001', '10001', '10001', '10011', '01101'],
-  v: ['00000', '00000', '10001', '10001', '10001', '01010', '00100'],
-  w: ['00000', '00000', '10001', '10001', '10101', '11011', '10001'],
-  x: ['00000', '00000', '10001', '01010', '00100', '01010', '10001'],
-  y: ['00000', '00000', '10001', '10001', '01111', '00001', '01110'],
-  z: ['00000', '00000', '11111', '00010', '00100', '01000', '11111'],
-  '0': ['01110', '10001', '10011', '10101', '11001', '10001', '01110'],
-  '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
-  '2': ['01110', '10001', '00001', '00110', '01000', '10000', '11111'],
-  '3': ['11110', '00001', '00001', '01110', '00001', '00001', '11110'],
-  '4': ['00010', '00110', '01010', '10010', '11111', '00010', '00010'],
-  '5': ['11111', '10000', '11110', '00001', '00001', '10001', '01110'],
-  '6': ['01110', '10000', '10000', '11110', '10001', '10001', '01110'],
-  '7': ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
-  '8': ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
-  '9': ['01110', '10001', '10001', '01111', '00001', '00001', '01110'],
-  '#': ['01010', '11111', '01010', '01010', '11111', '01010', '00000'],
-  $: ['00100', '01111', '10100', '01110', '00101', '11110', '00100'],
-  '.': ['00000', '00000', '00000', '00000', '00000', '01100', '01100'],
-  ',': ['00000', '00000', '00000', '00000', '00100', '00100', '01000'],
-  ':': ['00000', '01100', '01100', '00000', '01100', '01100', '00000'],
-  '-': ['00000', '00000', '00000', '11111', '00000', '00000', '00000'],
-  _: ['00000', '00000', '00000', '00000', '00000', '00000', '11111'],
-  '/': ['00001', '00010', '00010', '00100', '01000', '01000', '10000'],
-  '(': ['00010', '00100', '01000', '01000', '01000', '00100', '00010'],
-  ')': ['01000', '00100', '00010', '00010', '00010', '00100', '01000'],
-  '+': ['00000', '00100', '00100', '11111', '00100', '00100', '00000'],
-  '|': ['00100', '00100', '00100', '00100', '00100', '00100', '00100'],
-  '@': ['01110', '10001', '10111', '10101', '10111', '10000', '01110'],
-  '!': ['00100', '00100', '00100', '00100', '00100', '00000', '00100'],
-  '×': ['00000', '10001', '01010', '00100', '01010', '10001', '00000'],
-  '·': ['00000', '00000', '00000', '00100', '00000', '00000', '00000'],
+const RECEIPT_VECTOR_GLYPHS = {
+  ' ': { w: 0.42, strokes: [] },
+  A: { w: 0.72, strokes: [[[0.06, 1], [0.36, 0], [0.66, 1]], [[0.16, 0.66], [0.56, 0.66]]] },
+  B: {
+    w: 0.68,
+    strokes: [
+      [[0.1, 1], [0.1, 0], [0.46, 0], [0.58, 0.1], [0.58, 0.36], [0.44, 0.48], [0.1, 0.48]],
+      [[0.44, 0.48], [0.62, 0.6], [0.62, 0.88], [0.48, 1], [0.1, 1]],
+    ],
+  },
+  C: {
+    w: 0.68,
+    strokes: [[[0.6, 0.16], [0.46, 0], [0.24, 0], [0.1, 0.18], [0.1, 0.82], [0.24, 1], [0.48, 1], [0.6, 0.84]]],
+  },
+  D: {
+    w: 0.7,
+    strokes: [[[0.1, 1], [0.1, 0], [0.44, 0], [0.6, 0.18], [0.6, 0.82], [0.44, 1], [0.1, 1]]],
+  },
+  E: {
+    w: 0.64,
+    strokes: [
+      [[0.56, 0], [0.1, 0], [0.1, 1], [0.58, 1]],
+      [[0.1, 0.48], [0.46, 0.48]],
+    ],
+  },
+  F: {
+    w: 0.6,
+    strokes: [
+      [[0.54, 0], [0.1, 0], [0.1, 1]],
+      [[0.1, 0.48], [0.44, 0.48]],
+    ],
+  },
+  G: {
+    w: 0.72,
+    strokes: [
+      [[0.6, 0.16], [0.46, 0], [0.24, 0], [0.1, 0.18], [0.1, 0.82], [0.24, 1], [0.5, 1], [0.62, 0.84], [0.62, 0.54], [0.38, 0.54]],
+    ],
+  },
+  H: { w: 0.7, strokes: [[[0.1, 0], [0.1, 1]], [[0.6, 0], [0.6, 1]], [[0.1, 0.48], [0.6, 0.48]]] },
+  I: { w: 0.36, strokes: [[[0.18, 0], [0.18, 1]], [[0.06, 0], [0.3, 0]], [[0.06, 1], [0.3, 1]]] },
+  J: { w: 0.56, strokes: [[[0.46, 0], [0.46, 0.82], [0.34, 1], [0.16, 1], [0.06, 0.84]]] },
+  K: { w: 0.68, strokes: [[[0.1, 0], [0.1, 1]], [[0.58, 0], [0.12, 0.52], [0.6, 1]]] },
+  L: { w: 0.58, strokes: [[[0.1, 0], [0.1, 1], [0.54, 1]]] },
+  M: { w: 0.82, strokes: [[[0.1, 1], [0.1, 0], [0.41, 0.62], [0.72, 0], [0.72, 1]]] },
+  N: { w: 0.72, strokes: [[[0.1, 1], [0.1, 0], [0.62, 1], [0.62, 0]]] },
+  O: {
+    w: 0.74,
+    strokes: [
+      [[0.26, 0], [0.48, 0], [0.64, 0.18], [0.64, 0.82], [0.48, 1], [0.26, 1], [0.1, 0.82], [0.1, 0.18], [0.26, 0]],
+    ],
+  },
+  P: { w: 0.66, strokes: [[[0.1, 1], [0.1, 0], [0.46, 0], [0.58, 0.12], [0.58, 0.42], [0.46, 0.54], [0.1, 0.54]]] },
+  Q: {
+    w: 0.74,
+    strokes: [
+      [[0.26, 0], [0.48, 0], [0.64, 0.18], [0.64, 0.82], [0.48, 1], [0.26, 1], [0.1, 0.82], [0.1, 0.18], [0.26, 0]],
+      [[0.44, 0.74], [0.66, 1.04]],
+    ],
+  },
+  R: {
+    w: 0.68,
+    strokes: [
+      [[0.1, 1], [0.1, 0], [0.46, 0], [0.58, 0.12], [0.58, 0.4], [0.46, 0.52], [0.1, 0.52]],
+      [[0.38, 0.52], [0.6, 1]],
+    ],
+  },
+  S: {
+    w: 0.66,
+    strokes: [
+      [[0.56, 0.14], [0.44, 0], [0.22, 0], [0.1, 0.14], [0.1, 0.34], [0.24, 0.46], [0.46, 0.52], [0.58, 0.66], [0.58, 0.86], [0.44, 1], [0.2, 1], [0.08, 0.86]],
+    ],
+  },
+  T: { w: 0.66, strokes: [[[0.04, 0], [0.62, 0]], [[0.33, 0], [0.33, 1]]] },
+  U: { w: 0.7, strokes: [[[0.1, 0], [0.1, 0.82], [0.24, 1], [0.46, 1], [0.6, 0.82], [0.6, 0]]] },
+  V: { w: 0.7, strokes: [[[0.06, 0], [0.35, 1], [0.64, 0]]] },
+  W: { w: 0.88, strokes: [[[0.06, 0], [0.24, 1], [0.44, 0.32], [0.64, 1], [0.82, 0]]] },
+  X: { w: 0.68, strokes: [[[0.08, 0], [0.6, 1]], [[0.6, 0], [0.08, 1]]] },
+  Y: { w: 0.66, strokes: [[[0.08, 0], [0.33, 0.52], [0.58, 0]], [[0.33, 0.52], [0.33, 1]]] },
+  Z: { w: 0.66, strokes: [[[0.08, 0], [0.58, 0], [0.08, 1], [0.58, 1]]] },
+
+  a: {
+    w: 0.58,
+    strokes: [
+      [[0.12, 0.4], [0.24, 0.32], [0.4, 0.32], [0.48, 0.44], [0.48, 1]],
+      [[0.48, 0.62], [0.2, 0.62], [0.08, 0.72], [0.08, 0.9], [0.2, 1], [0.38, 1], [0.48, 0.88]],
+    ],
+  },
+  b: {
+    w: 0.6,
+    strokes: [
+      [[0.1, 0], [0.1, 1]],
+      [[0.1, 0.46], [0.24, 0.32], [0.4, 0.32], [0.52, 0.48], [0.52, 0.84], [0.4, 1], [0.22, 1], [0.1, 0.88]],
+    ],
+  },
+  c: {
+    w: 0.54,
+    strokes: [[[0.46, 0.44], [0.34, 0.32], [0.18, 0.32], [0.08, 0.48], [0.08, 0.84], [0.18, 1], [0.36, 1], [0.46, 0.88]]],
+  },
+  d: {
+    w: 0.6,
+    strokes: [
+      [[0.5, 0], [0.5, 1]],
+      [[0.5, 0.46], [0.36, 0.32], [0.2, 0.32], [0.08, 0.48], [0.08, 0.84], [0.2, 1], [0.38, 1], [0.5, 0.88]],
+    ],
+  },
+  e: {
+    w: 0.58,
+    strokes: [
+      [[0.1, 0.66], [0.5, 0.66], [0.5, 0.46], [0.38, 0.32], [0.2, 0.32], [0.08, 0.48], [0.08, 0.84], [0.2, 1], [0.44, 1]],
+    ],
+  },
+  f: { w: 0.42, strokes: [[[0.38, 0.04], [0.24, 0], [0.16, 0.14], [0.16, 1]], [[0.06, 0.38], [0.34, 0.38]]] },
+  g: {
+    w: 0.6,
+    strokes: [
+      [[0.5, 0.32], [0.5, 1.06], [0.38, 1.2], [0.16, 1.2]],
+      [[0.5, 0.46], [0.36, 0.32], [0.2, 0.32], [0.08, 0.48], [0.08, 0.84], [0.2, 1], [0.38, 1], [0.5, 0.88]],
+    ],
+  },
+  h: { w: 0.6, strokes: [[[0.1, 0], [0.1, 1]], [[0.1, 0.48], [0.24, 0.32], [0.4, 0.32], [0.5, 0.46], [0.5, 1]]] },
+  i: { w: 0.28, strokes: [[[0.14, 0.34], [0.14, 1]]], dots: [[0.14, 0.1, 0.055]] },
+  j: { w: 0.34, strokes: [[[0.22, 0.34], [0.22, 1.06], [0.12, 1.2], [0.04, 1.18]]], dots: [[0.22, 0.1, 0.055]] },
+  k: { w: 0.54, strokes: [[[0.1, 0], [0.1, 1]], [[0.46, 0.34], [0.12, 0.7], [0.48, 1]]] },
+  l: { w: 0.28, strokes: [[[0.14, 0], [0.14, 0.92], [0.22, 1]]] },
+  m: {
+    w: 0.84,
+    strokes: [
+      [[0.1, 0.32], [0.1, 1]],
+      [[0.1, 0.46], [0.22, 0.32], [0.36, 0.32], [0.42, 0.46], [0.42, 1]],
+      [[0.42, 0.46], [0.54, 0.32], [0.68, 0.32], [0.74, 0.46], [0.74, 1]],
+    ],
+  },
+  n: { w: 0.6, strokes: [[[0.1, 0.32], [0.1, 1]], [[0.1, 0.48], [0.24, 0.32], [0.4, 0.32], [0.5, 0.46], [0.5, 1]]] },
+  o: {
+    w: 0.6,
+    strokes: [
+      [[0.22, 0.32], [0.38, 0.32], [0.5, 0.46], [0.5, 0.86], [0.38, 1], [0.22, 1], [0.1, 0.86], [0.1, 0.46], [0.22, 0.32]],
+    ],
+  },
+  p: {
+    w: 0.6,
+    strokes: [
+      [[0.1, 0.32], [0.1, 1.2]],
+      [[0.1, 0.46], [0.24, 0.32], [0.4, 0.32], [0.52, 0.48], [0.52, 0.84], [0.4, 1], [0.22, 1], [0.1, 0.88]],
+    ],
+  },
+  q: {
+    w: 0.6,
+    strokes: [
+      [[0.5, 0.32], [0.5, 1.2]],
+      [[0.5, 0.46], [0.36, 0.32], [0.2, 0.32], [0.08, 0.48], [0.08, 0.84], [0.2, 1], [0.38, 1], [0.5, 0.88]],
+    ],
+  },
+  r: { w: 0.42, strokes: [[[0.1, 0.32], [0.1, 1]], [[0.1, 0.5], [0.22, 0.34], [0.36, 0.34]]] },
+  s: {
+    w: 0.52,
+    strokes: [
+      [[0.44, 0.42], [0.34, 0.32], [0.18, 0.32], [0.08, 0.42], [0.08, 0.56], [0.2, 0.64], [0.36, 0.68], [0.46, 0.78], [0.46, 0.9], [0.34, 1], [0.16, 1], [0.06, 0.9]],
+    ],
+  },
+  t: { w: 0.4, strokes: [[[0.18, 0.08], [0.18, 0.9], [0.28, 1], [0.36, 0.98]], [[0.06, 0.34], [0.34, 0.34]]] },
+  u: { w: 0.6, strokes: [[[0.1, 0.32], [0.1, 0.86], [0.22, 1], [0.38, 1], [0.5, 0.84]], [[0.5, 0.32], [0.5, 1]]] },
+  v: { w: 0.56, strokes: [[[0.06, 0.32], [0.28, 1], [0.5, 0.32]]] },
+  w: { w: 0.78, strokes: [[[0.06, 0.32], [0.22, 1], [0.39, 0.48], [0.56, 1], [0.72, 0.32]]] },
+  x: { w: 0.54, strokes: [[[0.08, 0.32], [0.46, 1]], [[0.46, 0.32], [0.08, 1]]] },
+  y: { w: 0.56, strokes: [[[0.08, 0.32], [0.28, 0.94]], [[0.48, 0.32], [0.22, 1.18], [0.1, 1.2]]] },
+  z: { w: 0.52, strokes: [[[0.08, 0.32], [0.44, 0.32], [0.08, 1], [0.44, 1]]] },
+
+  '0': {
+    w: 0.64,
+    strokes: [
+      [[0.22, 0], [0.42, 0], [0.56, 0.16], [0.56, 0.84], [0.42, 1], [0.22, 1], [0.08, 0.84], [0.08, 0.16], [0.22, 0]],
+      [[0.16, 0.82], [0.48, 0.18]],
+    ],
+  },
+  '1': { w: 0.5, strokes: [[[0.12, 0.2], [0.28, 0], [0.28, 1]], [[0.1, 1], [0.44, 1]]] },
+  '2': {
+    w: 0.62,
+    strokes: [[[0.08, 0.2], [0.2, 0], [0.42, 0], [0.54, 0.16], [0.54, 0.38], [0.08, 1], [0.56, 1]]],
+  },
+  '3': {
+    w: 0.62,
+    strokes: [
+      [[0.08, 0.14], [0.22, 0], [0.42, 0], [0.54, 0.14], [0.54, 0.36], [0.4, 0.48], [0.24, 0.48]],
+      [[0.4, 0.48], [0.56, 0.62], [0.56, 0.86], [0.42, 1], [0.2, 1], [0.08, 0.86]],
+    ],
+  },
+  '4': { w: 0.64, strokes: [[[0.44, 1], [0.44, 0], [0.06, 0.68], [0.58, 0.68]]] },
+  '5': {
+    w: 0.62,
+    strokes: [[[0.52, 0], [0.12, 0], [0.1, 0.44], [0.4, 0.44], [0.54, 0.58], [0.54, 0.86], [0.4, 1], [0.18, 1], [0.08, 0.88]]],
+  },
+  '6': {
+    w: 0.64,
+    strokes: [
+      [[0.5, 0.12], [0.38, 0], [0.22, 0], [0.1, 0.18], [0.1, 0.84], [0.22, 1], [0.42, 1], [0.54, 0.84], [0.54, 0.58], [0.42, 0.46], [0.22, 0.46], [0.1, 0.6]],
+    ],
+  },
+  '7': { w: 0.6, strokes: [[[0.08, 0], [0.54, 0], [0.22, 1]]] },
+  '8': {
+    w: 0.64,
+    strokes: [
+      [[0.22, 0.48], [0.1, 0.36], [0.1, 0.14], [0.22, 0], [0.42, 0], [0.54, 0.14], [0.54, 0.36], [0.42, 0.48], [0.22, 0.48]],
+      [[0.22, 0.48], [0.08, 0.62], [0.08, 0.86], [0.22, 1], [0.42, 1], [0.56, 0.86], [0.56, 0.62], [0.42, 0.48]],
+    ],
+  },
+  '9': {
+    w: 0.64,
+    strokes: [
+      [[0.14, 0.88], [0.26, 1], [0.42, 1], [0.54, 0.82], [0.54, 0.16], [0.42, 0], [0.22, 0], [0.1, 0.16], [0.1, 0.42], [0.22, 0.54], [0.42, 0.54], [0.54, 0.4]],
+    ],
+  },
+  '#': {
+    w: 0.66,
+    strokes: [
+      [[0.24, 0.08], [0.16, 0.92]],
+      [[0.48, 0.08], [0.4, 0.92]],
+      [[0.06, 0.36], [0.58, 0.36]],
+      [[0.04, 0.66], [0.56, 0.66]],
+    ],
+  },
+  $: {
+    w: 0.64,
+    strokes: [
+      [[0.52, 0.2], [0.4, 0.08], [0.22, 0.08], [0.1, 0.2], [0.1, 0.38], [0.22, 0.48], [0.42, 0.54], [0.54, 0.66], [0.54, 0.82], [0.42, 0.92], [0.2, 0.92], [0.08, 0.8]],
+      [[0.32, -0.04], [0.32, 1.04]],
+    ],
+  },
+  '.': { w: 0.26, strokes: [], dots: [[0.13, 0.94, 0.06]] },
+  ',': { w: 0.28, strokes: [[[0.14, 0.92], [0.08, 1.1]]], dots: [[0.14, 0.9, 0.055]] },
+  ':': { w: 0.28, strokes: [], dots: [[0.14, 0.4, 0.058], [0.14, 0.9, 0.058]] },
+  '-': { w: 0.44, strokes: [[[0.08, 0.54], [0.36, 0.54]]] },
+  _: { w: 0.54, strokes: [[[0.04, 1.02], [0.5, 1.02]]] },
+  '/': { w: 0.48, strokes: [[[0.42, -0.02], [0.06, 1.04]]] },
+  '(': { w: 0.36, strokes: [[[0.28, -0.02], [0.14, 0.26], [0.14, 0.78], [0.28, 1.06]]] },
+  ')': { w: 0.36, strokes: [[[0.08, -0.02], [0.22, 0.26], [0.22, 0.78], [0.08, 1.06]]] },
+  '+': { w: 0.54, strokes: [[[0.27, 0.24], [0.27, 0.8]], [[0.06, 0.52], [0.48, 0.52]]] },
+  '|': { w: 0.26, strokes: [[[0.13, -0.04], [0.13, 1.08]]] },
+  '@': {
+    w: 0.78,
+    strokes: [
+      [[0.52, 0.72], [0.42, 0.8], [0.28, 0.8], [0.2, 0.68], [0.2, 0.42], [0.32, 0.3], [0.48, 0.3], [0.56, 0.44], [0.52, 0.74], [0.64, 0.78], [0.7, 0.58], [0.68, 0.2], [0.52, 0.06], [0.24, 0.06], [0.08, 0.24], [0.08, 0.78], [0.24, 0.98], [0.56, 0.98]],
+    ],
+  },
+  '!': { w: 0.28, strokes: [[[0.14, 0], [0.14, 0.72]]], dots: [[0.14, 0.94, 0.06]] },
+  'Ã': { w: 0.54, strokes: [[[0.1, 0.36], [0.44, 0.84]], [[0.44, 0.36], [0.1, 0.84]]] },
+  'Â·': { w: 0.32, strokes: [], dots: [[0.16, 0.54, 0.065]] },
+  '%': {
+    w: 0.74,
+    strokes: [[[0.62, 0.04], [0.12, 0.98]]],
+    dots: [[0.2, 0.22, 0.11], [0.54, 0.8, 0.11]],
+  },
+  '&': {
+    w: 0.68,
+    strokes: [
+      [[0.58, 0.98], [0.12, 0.36], [0.12, 0.14], [0.26, 0.02], [0.4, 0.14], [0.4, 0.32], [0.1, 0.64], [0.1, 0.86], [0.26, 1], [0.46, 0.94], [0.58, 0.66]],
+    ],
+  },
+  '*': {
+    w: 0.5,
+    strokes: [
+      [[0.25, 0.12], [0.25, 0.56]],
+      [[0.07, 0.24], [0.43, 0.44]],
+      [[0.43, 0.24], [0.07, 0.44]],
+    ],
+  },
+  '?': {
+    w: 0.56,
+    strokes: [[[0.1, 0.2], [0.22, 0], [0.42, 0], [0.5, 0.16], [0.46, 0.36], [0.28, 0.52], [0.28, 0.72]]],
+    dots: [[0.28, 0.94, 0.06]],
+  },
 };
 
 const RECEIPT_CRC_TABLE = (() => {
@@ -358,6 +563,22 @@ function hexToRgbTuple(hex) {
   ];
 }
 
+function computeReceiptTxnId(order) {
+  const cleanNum = String(order.orderNumber || 'VS0000').replace(/[^A-Z0-9]/gi, '').toUpperCase() || 'VS0000';
+  const seed = `${order.id || ''}|${order.orderNumber}|${order.createdAt || ''}|${order.discordId || ''}|${order.totalCents || 0}`;
+  let h1 = 2166136261;
+  let h2 = 374761393;
+  for (let i = 0; i < seed.length; i += 1) {
+    const ch = seed.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= ch + i;
+    h2 = Math.imul(h2, 668265263);
+  }
+  const suffix = `${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`.toUpperCase().slice(0, 8);
+  return `TXN-${cleanNum}-${suffix}`;
+}
+
 function generateReceiptQrBits(seed, size = 21) {
   const grid = Array.from({ length: size }, () => Array(size).fill(false));
   const placeFinder = (r0, c0) => {
@@ -391,108 +612,325 @@ function generateReceiptQrBits(seed, size = 21) {
   return grid;
 }
 
+function generateReceiptBarcodeWidths(seed) {
+  const widths = [2, 1, 1, 2, 3, 1];
+  let hash = 2166136261;
+  for (let i = 0; i < 42; i += 1) {
+    const ch = seed.charCodeAt(i % Math.max(1, seed.length));
+    hash ^= (ch + i * 29) & 0xff;
+    hash = Math.imul(hash, 16777619);
+    widths.push(((hash >>> (i % 13)) & 3) + 1);
+  }
+  widths.push(2, 3, 1, 1, 2, 1, 2);
+  return widths;
+}
+
 function renderCompletionReceiptPngBuffer({ order, appliedSales = [], actorName = 'Staff' }) {
-  const items = (order.items || []).slice(0, 6);
-  const completedAt = order.completedAt || new Date().toISOString();
+  const items = (order.items || []).slice(0, 8);
+  const completedAt = order.completedAt || order.updatedAt || new Date().toISOString();
   const duration = formatDurationCompact(order.createdAt, completedAt);
   const seal = computeReceiptVerificationCode(order.orderNumber, order.createdAt);
+  const txnId = computeReceiptTxnId(order);
 
-  const width = 840;
-  const height = 398 + Math.max(1, items.length) * 54;
+  const width = 920;
+  const paperX = 76;
+  const paperW = width - paperX * 2;
+  const toothW = 16;
+  const toothH = 8;
+  const paperTop = 50;
+  const itemRowH = 62;
+  const hasNote = Boolean(order.buyerNote && String(order.buyerNote).trim());
+  const paperH = 566 + Math.max(1, items.length) * itemRowH + (hasNote ? 56 : 0);
+  const height = paperTop + paperH + 54;
+
   const rgba = new Uint8Array(width * height * 4);
 
-  const fillRect = (x, y, w, h, hex, alpha = 255) => {
+  const blendPixel = (px, py, r, g, b, alpha01) => {
+    if (px < 0 || px >= width || py < 0 || py >= height || alpha01 <= 0.002) return;
+    const idx = (py * width + px) * 4;
+    const a = Math.min(1, alpha01);
+    const inv = 1 - a;
+    rgba[idx] = Math.round(rgba[idx] * inv + r * a);
+    rgba[idx + 1] = Math.round(rgba[idx + 1] * inv + g * a);
+    rgba[idx + 2] = Math.round(rgba[idx + 2] * inv + b * a);
+    rgba[idx + 3] = 255;
+  };
+
+  const fillRect = (x, y, w, h, hex, alpha01 = 1) => {
     const [r, g, b] = hexToRgbTuple(hex);
     const x0 = Math.max(0, Math.floor(x));
     const y0 = Math.max(0, Math.floor(y));
-    const x1 = Math.min(width, Math.floor(x + w));
-    const y1 = Math.min(height, Math.floor(y + h));
+    const x1 = Math.min(width, Math.ceil(x + w));
+    const y1 = Math.min(height, Math.ceil(y + h));
     for (let py = y0; py < y1; py += 1) {
       for (let px = x0; px < x1; px += 1) {
-        const idx = (py * width + px) * 4;
-        rgba[idx] = r;
-        rgba[idx + 1] = g;
-        rgba[idx + 2] = b;
-        rgba[idx + 3] = alpha;
+        blendPixel(px, py, r, g, b, alpha01);
       }
     }
   };
 
-  const drawText = (text, x, y, scale, hex, align = 'left') => {
-    const clean = String(text || '').replace(/[^\x20-\x7E×·]/g, '');
-    const [r, g, b] = hexToRgbTuple(hex);
-    const stepX = 6 * scale;
-    const totalW = clean.length * stepX;
-    let cursorX = align === 'right' ? Math.round(x - totalW) : Math.round(x);
-    for (let i = 0; i < clean.length; i += 1) {
-      const glyph = RECEIPT_GLYPHS[clean[i]] || RECEIPT_GLYPHS[clean[i].toUpperCase()] || RECEIPT_GLYPHS[' '];
-      for (let row = 0; row < 7; row += 1) {
-        const line = glyph[row];
-        for (let col = 0; col < 5; col += 1) {
-          if (line[col] !== '1') continue;
-          const px0 = cursorX + col * scale;
-          const py0 = Math.round(y) + row * scale;
-          for (let sy = 0; sy < scale; sy += 1) {
-            for (let sx = 0; sx < scale; sx += 1) {
-              const px = px0 + sx;
-              const py = py0 + sy;
-              if (px >= 0 && px < width && py >= 0 && py < height) {
-                const idx = (py * width + px) * 4;
-                rgba[idx] = r;
-                rgba[idx + 1] = g;
-                rgba[idx + 2] = b;
-                rgba[idx + 3] = 255;
-              }
-            }
-          }
+  const drawAaLine = (x1, y1, x2, y2, thickness, r, g, b, alpha01 = 1) => {
+    const rad = thickness * 0.5;
+    const pad = rad + 1.2;
+    const minX = Math.max(0, Math.floor(Math.min(x1, x2) - pad));
+    const maxX = Math.min(width - 1, Math.ceil(Math.max(x1, x2) + pad));
+    const minY = Math.max(0, Math.floor(Math.min(y1, y2) - pad));
+    const maxY = Math.min(height - 1, Math.ceil(Math.max(y1, y2) + pad));
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lenSq = dx * dx + dy * dy;
+
+    for (let py = minY; py <= maxY; py += 1) {
+      for (let px = minX; px <= maxX; px += 1) {
+        let t = 0;
+        if (lenSq > 0.0001) {
+          t = ((px - x1) * dx + (py - y1) * dy) / lenSq;
+          if (t < 0) t = 0;
+          else if (t > 1) t = 1;
+        }
+        const cx = x1 + t * dx;
+        const cy = y1 + t * dy;
+        const dist = Math.hypot(px - cx, py - cy);
+        const cov = Math.max(0, Math.min(1, rad + 0.65 - dist));
+        if (cov > 0.01) {
+          blendPixel(px, py, r, g, b, cov * alpha01);
         }
       }
-      cursorX += stepX;
     }
   };
 
-  fillRect(0, 0, width, height, '#09090B');
-  fillRect(18, 18, width - 36, height - 36, '#FAF9F6');
+  const drawAaDisc = (cx, cy, rad, r, g, b, alpha01 = 1) => {
+    const pad = rad + 1.2;
+    const minX = Math.max(0, Math.floor(cx - pad));
+    const maxX = Math.min(width - 1, Math.ceil(cx + pad));
+    const minY = Math.max(0, Math.floor(cy - pad));
+    const maxY = Math.min(height - 1, Math.ceil(cy + pad));
+    for (let py = minY; py <= maxY; py += 1) {
+      for (let px = minX; px <= maxX; px += 1) {
+        const dist = Math.hypot(px - cx, py - cy);
+        const cov = Math.max(0, Math.min(1, rad + 0.65 - dist));
+        if (cov > 0.01) {
+          blendPixel(px, py, r, g, b, cov * alpha01);
+        }
+      }
+    }
+  };
 
-  for (let py = 18; py < 128; py += 1) {
-    const t = (py - 18) / 110;
-    const r = Math.round(15 + t * (6 - 15));
-    const g = Math.round(23 + t * (95 - 23));
-    const b = Math.round(42 + t * (70 - 42));
-    for (let px = 18; px < width - 18; px += 1) {
-      const xt = (px - 18) / (width - 36);
-      const r2 = Math.round(r + xt * 34);
-      const g2 = Math.round(g + xt * 18);
-      const b2 = Math.round(b + xt * 40);
+  const measureText = (text, size, tracking = 0.08) => {
+    const clean = String(text || '').replace(/[^\x20-\x7EÃÂ·]/g, '');
+    let total = 0;
+    for (let i = 0; i < clean.length; i += 1) {
+      const g = RECEIPT_VECTOR_GLYPHS[clean[i]] || RECEIPT_VECTOR_GLYPHS[clean[i].toUpperCase()] || RECEIPT_VECTOR_GLYPHS[' '];
+      total += (g.w + tracking) * size;
+    }
+    return Math.max(0, total - tracking * size);
+  };
+
+  const drawText = (text, x, y, size, hex, opts = {}) => {
+    const clean = String(text || '').replace(/[^\x20-\x7EÃÂ·]/g, '');
+    const align = opts.align || 'left';
+    const bold = opts.bold ?? false;
+    const alpha01 = opts.alpha ?? 1;
+    const tracking = opts.tracking ?? 0.09;
+    const [r, g, b] = hexToRgbTuple(hex);
+    const totalW = measureText(clean, size, tracking);
+    let cursorX =
+      align === 'right' ? x - totalW : align === 'center' ? x - totalW * 0.5 : x;
+    const strokeThick = Math.max(1.25, size * (bold ? 0.145 : 0.105));
+
+    for (let i = 0; i < clean.length; i += 1) {
+      const glyph =
+        RECEIPT_VECTOR_GLYPHS[clean[i]] ||
+        RECEIPT_VECTOR_GLYPHS[clean[i].toUpperCase()] ||
+        RECEIPT_VECTOR_GLYPHS[' '];
+      for (const poly of glyph.strokes) {
+        for (let k = 0; k < poly.length - 1; k += 1) {
+          const [x1, y1] = poly[k];
+          const [x2, y2] = poly[k + 1];
+          drawAaLine(
+            cursorX + x1 * size,
+            y + y1 * size,
+            cursorX + x2 * size,
+            y + y2 * size,
+            strokeThick,
+            r,
+            g,
+            b,
+            alpha01
+          );
+        }
+      }
+      if (glyph.dots) {
+        for (const [dx, dy, dr] of glyph.dots) {
+          drawAaDisc(
+            cursorX + dx * size,
+            y + dy * size,
+            Math.max(1, dr * size * (bold ? 1.2 : 1)),
+            r,
+            g,
+            b,
+            alpha01
+          );
+        }
+      }
+      cursorX += (glyph.w + tracking) * size;
+    }
+  };
+
+  // Studio desk background
+  const cxDesk = width * 0.5;
+  const cyDesk = height * 0.42;
+  const maxRad = Math.hypot(width * 0.65, height * 0.65);
+  for (let py = 0; py < height; py += 1) {
+    for (let px = 0; px < width; px += 1) {
+      const d = Math.hypot(px - cxDesk, py - cyDesk) / maxRad;
+      const glow = Math.max(0, 1 - d * 1.15);
+      const grain = (((px * 73856093) ^ (py * 19349663)) & 7) - 3;
       const idx = (py * width + px) * 4;
-      rgba[idx] = Math.min(255, r2);
-      rgba[idx + 1] = Math.min(255, g2);
-      rgba[idx + 2] = Math.min(255, b2);
+      rgba[idx] = Math.max(0, Math.min(255, Math.round(11 + glow * 17 + grain * 0.4)));
+      rgba[idx + 1] = Math.max(0, Math.min(255, Math.round(13 + glow * 19 + grain * 0.4)));
+      rgba[idx + 2] = Math.max(0, Math.min(255, Math.round(19 + glow * 28 + grain * 0.4)));
       rgba[idx + 3] = 255;
     }
   }
-  fillRect(18, 124, width - 36, 4, '#10B981');
 
-  drawText('VORTEXSHOP', 46, 42, 4, '#FFFFFF');
-  drawText('OFFICIAL VERIFIED TRANSACTION RECEIPT', 46, 82, 2, '#A7F3D0');
-  drawText(order.orderNumber, width - 46, 44, 3, '#6EE7B7', 'right');
-  drawText(`SEAL ${seal}`, width - 46, 78, 2, '#E4E4E7', 'right');
+  // Ambient drop shadow
+  for (const s of [
+    { spread: 26, offY: 16, alpha: 0.22 },
+    { spread: 14, offY: 9, alpha: 0.26 },
+    { spread: 6, offY: 4, alpha: 0.28 },
+  ]) {
+    const sx0 = Math.max(0, paperX - s.spread);
+    const sx1 = Math.min(width, paperX + paperW + s.spread);
+    const sy0 = Math.max(0, paperTop - s.spread + s.offY);
+    const sy1 = Math.min(height, paperTop + paperH + s.spread + s.offY);
+    for (let py = sy0; py < sy1; py += 1) {
+      for (let px = sx0; px < sx1; px += 1) {
+        const dx = px < paperX ? paperX - px : px > paperX + paperW ? px - (paperX + paperW) : 0;
+        const dy =
+          py < paperTop + s.offY
+            ? paperTop + s.offY - py
+            : py > paperTop + paperH + s.offY
+              ? py - (paperTop + paperH + s.offY)
+              : 0;
+        const dist = Math.hypot(dx, dy);
+        if (dist <= s.spread) {
+          const t = 1 - dist / s.spread;
+          blendPixel(px, py, 0, 0, 0, t * t * s.alpha);
+        }
+      }
+    }
+  }
 
-  fillRect(42, 146, width - 84, 62, '#FFFFFF');
-  fillRect(42, 146, width - 84, 1, '#E4E4E7');
-  fillRect(42, 207, width - 84, 1, '#E4E4E7');
+  // Serrated ivory thermal/cotton paper sheet with crease & grain
+  const creaseY = paperTop + Math.round(paperH * 0.49);
+  for (let py = paperTop; py < paperTop + paperH; py += 1) {
+    const relY = py - paperTop;
+    const vRatio = relY / paperH;
+    for (let px = paperX; px < paperX + paperW; px += 1) {
+      const localX = (px - paperX) % toothW;
+      const toothTri =
+        localX < toothW * 0.5
+          ? (localX / (toothW * 0.5)) * toothH
+          : ((toothW - localX) / (toothW * 0.5)) * toothH;
+      if (relY < toothTri || relY > paperH - toothTri) continue;
+      const edgeAlpha =
+        relY - toothTri < 1
+          ? relY - toothTri
+          : paperH - toothTri - relY < 1
+            ? paperH - toothTri - relY
+            : 1;
+      const noiseHash = Math.imul((px * 374761393) ^ (py * 668265263), 1274126177);
+      const grain = ((noiseHash >>> 24) & 7) - 3.5;
+      const foldDelta = py - creaseY;
+      let foldShade = 0;
+      if (Math.abs(foldDelta) <= 8) {
+        foldShade = foldDelta < 0 ? -4 * (1 - Math.abs(foldDelta) / 8) : 3 * (1 - Math.abs(foldDelta) / 8);
+      }
+      blendPixel(
+        px,
+        py,
+        Math.max(0, Math.min(255, Math.round(251 - vRatio * 4 + grain * 0.65 + foldShade))),
+        Math.max(0, Math.min(255, Math.round(248 - vRatio * 4 + grain * 0.65 + foldShade))),
+        Math.max(0, Math.min(255, Math.round(241 - vRatio * 6 + grain * 0.65 + foldShade))),
+        Math.max(0, Math.min(1, edgeAlpha))
+      );
+    }
+  }
 
-  drawText(`BUYER: ${String(order.discordUsername || order.customerName || 'Customer').slice(0, 26)}`, 56, 158, 2, '#18181B');
-  drawText(`STAFF: ${String(actorName).slice(0, 20)}`, 56, 182, 2, '#52525B');
-  drawText(`STATUS: ${order.status || 'COMPLETED'}`, width - 56, 158, 2, '#059669', 'right');
-  drawText(`COMPLETED IN ${duration}`, width - 56, 182, 2, '#52525B', 'right');
+  const innerL = paperX + 46;
+  const innerR = paperX + paperW - 46;
+  const innerW = innerR - innerL;
 
-  drawText('ITEM DESCRIPTION', 46, 224, 2, '#71717A');
-  drawText('QTY', 540, 224, 2, '#71717A');
-  drawText('AMOUNT', width - 46, 224, 2, '#71717A', 'right');
-  fillRect(46, 244, width - 92, 2, '#E4E4E7');
+  const mastY = paperTop + 26;
+  const mastH = 104;
+  for (let py = mastY; py < mastY + mastH; py += 1) {
+    const yt = (py - mastY) / mastH;
+    for (let px = paperX + 24; px < paperX + paperW - 24; px += 1) {
+      const xt = (px - (paperX + 24)) / (paperW - 48);
+      blendPixel(
+        px,
+        py,
+        Math.min(255, Math.round(15 + xt * 28 + yt * 4)),
+        Math.min(255, Math.round(23 + xt * 10 + yt * 52)),
+        Math.min(255, Math.round(42 + xt * 34 + yt * 18)),
+        1
+      );
+    }
+  }
+  fillRect(paperX + 24, mastY + mastH - 4, paperW - 48, 4, '#10B981');
 
-  let y = 258;
+  const emblemX = innerL + 4;
+  const emblemY = mastY + 24;
+  drawAaLine(emblemX, emblemY, emblemX + 16, emblemY + 38, 4.5, 167, 243, 208, 1);
+  drawAaLine(emblemX + 32, emblemY, emblemX + 16, emblemY + 38, 4.5, 110, 231, 183, 1);
+  drawAaLine(emblemX + 9, emblemY + 2, emblemX + 16, emblemY + 18, 2.5, 196, 181, 253, 0.9);
+  drawAaLine(emblemX + 23, emblemY + 2, emblemX + 16, emblemY + 18, 2.5, 196, 181, 253, 0.9);
+
+  drawText('VORTEXSHOP', innerL + 46, mastY + 22, 26, '#FFFFFF', { bold: true });
+  drawText('OFFICIAL VERIFIED TRANSACTION RECEIPT', innerL + 46, mastY + 58, 12, '#A7F3D0', { bold: true });
+  drawText(`TERM #VS-01  Â·  ${txnId}`, innerL + 46, mastY + 78, 10, '#D4D4D8');
+
+  drawText(order.orderNumber || '#VS-0000', innerR, mastY + 24, 21, '#6EE7B7', { align: 'right', bold: true });
+  drawText(`SEAL ${seal}`, innerR, mastY + 56, 12, '#E4E4E7', { align: 'right', bold: true });
+  drawText(`${order.status || 'COMPLETED'} Â· ${order.paymentStatus || 'PAID'}`, innerR, mastY + 78, 10, '#A7F3D0', { align: 'right' });
+
+  const drawDashedRule = (yPos, hex = '#C4BEB0') => {
+    for (let x = innerL; x < innerR; x += 14) {
+      fillRect(x, yPos, 8, 1.5, hex, 0.9);
+    }
+  };
+
+  let curY = mastY + mastH + 24;
+  fillRect(innerL, curY, innerW, 74, '#FFFFFF', 0.72);
+  fillRect(innerL, curY, innerW, 1, '#DED8C8');
+  fillRect(innerL, curY + 73, innerW, 1, '#DED8C8');
+
+  const buyerLabel = String(order.customerName || order.discordUsername || 'Verified Buyer').slice(0, 26);
+  const discordLabel = String(order.discordUsername || 'Discord Linked').slice(0, 24);
+  const staffLabel = String(actorName || 'Vortex Staff').slice(0, 20);
+
+  drawText('CUSTOMER', innerL + 14, curY + 12, 10, '#71717A', { bold: true });
+  drawText(buyerLabel, innerL + 14, curY + 28, 13, '#18181B', { bold: true });
+  drawText(`Discord: ${discordLabel}`, innerL + 14, curY + 48, 11, '#52525B');
+
+  drawText('FULFILLMENT', innerL + 280, curY + 12, 10, '#71717A', { bold: true });
+  drawText(`Turnaround: ${duration}`, innerL + 280, curY + 28, 13, '#047857', { bold: true });
+  drawText(`Staff: ${staffLabel}`, innerL + 280, curY + 48, 11, '#52525B');
+
+  drawText('ISSUED DATE', innerR - 14, curY + 12, 10, '#71717A', { align: 'right', bold: true });
+  drawText(new Date(completedAt).toUTCString().slice(4, 22), innerR - 14, curY + 28, 12, '#18181B', { align: 'right', bold: true });
+  drawText('Currency: USD Ledger', innerR - 14, curY + 48, 11, '#52525B', { align: 'right' });
+
+  curY += 94;
+  drawText('ITEM DESCRIPTION', innerL, curY, 11, '#71717A', { bold: true });
+  drawText('QTY', innerL + 430, curY, 11, '#71717A', { bold: true });
+  drawText('UNIT', innerL + 520, curY, 11, '#71717A', { bold: true });
+  drawText('AMOUNT', innerR, curY, 11, '#71717A', { align: 'right', bold: true });
+  curY += 18;
+  drawDashedRule(curY, '#BEB7A7');
+  curY += 16;
+
   for (const item of items) {
     const matched = findBestCatalogProduct(item.productName, item.productId);
     const sale = appliedSales.find(
@@ -502,42 +940,178 @@ function renderCompletionReceiptPngBuffer({ order, appliedSales = [], actorName 
     );
     const stockNote = matched
       ? Number(matched.stock) <= 0
-        ? 'SOLD OUT'
-        : `${matched.stock} LEFT`
+        ? 'SOLD OUT Â· VERIFIED'
+        : `${matched.stock} LEFT IN VAULT`
       : sale
-        ? `+${sale.quantity} SOLD`
-        : 'VERIFIED';
+        ? `-${sale.quantity} INVENTORY VERIFIED`
+        : `${item.categoryName || 'DIGITAL ITEM'} Â· VERIFIED`;
 
-    drawText(String(item.productName || 'Item').slice(0, 32), 46, y, 2, '#09090B');
-    drawText(stockNote, 46, y + 22, 2, '#059669');
-    drawText(`x${item.quantity}`, 544, y + 6, 2, '#18181B');
+    drawText(String(item.productName || 'Item').slice(0, 34), innerL, curY, 14, '#09090B', { bold: true });
+    drawText(stockNote.slice(0, 36), innerL, curY + 23, 10, '#059669');
+    drawText(`x${item.quantity}`, innerL + 434, curY + 7, 13, '#18181B', { bold: true });
+    const unitStr = item.unitPriceCents > 0 ? `$${(item.unitPriceCents / 100).toFixed(2)}` : 'QUOTED';
+    drawText(unitStr, innerL + 520, curY + 7, 12, '#52525B');
     const amountLabel =
       item.unitPriceCents > 0
         ? `$${((item.unitPriceCents * item.quantity) / 100).toFixed(2)}`
-        : 'QUOTED';
-    drawText(amountLabel, width - 46, y + 6, 2, '#09090B', 'right');
-    fillRect(46, y + 44, width - 92, 1, '#E4E4E7');
-    y += 54;
+        : 'AGREED';
+    drawText(amountLabel, innerR, curY + 6, 14, '#09090B', { align: 'right', bold: true });
+
+    for (let dx = innerL; dx < innerR; dx += 8) {
+      fillRect(dx, curY + 48, 3, 1, '#D6D0C2');
+    }
+    curY += itemRowH;
   }
 
-  const totalBoxY = y + 10;
-  fillRect(42, totalBoxY, width - 84, 58, '#18181B');
-  drawText('TOTAL PAID (USD)', 62, totalBoxY + 20, 2, '#D4D4D8');
-  const totalStr = order.totalCents > 0 ? `$${(order.totalCents / 100).toFixed(2)}` : 'SETTLED';
-  drawText(totalStr, width - 62, totalBoxY + 14, 3, '#34D399', 'right');
+  if (hasNote) {
+    fillRect(innerL, curY + 4, innerW, 38, '#F5F0E1', 0.9);
+    fillRect(innerL, curY + 4, innerW, 1, '#DFD7C4');
+    fillRect(innerL, curY + 41, innerW, 1, '#DFD7C4');
+    drawText(`NOTE: ${String(order.buyerNote).trim().slice(0, 62)}`, innerL + 12, curY + 17, 11, '#44403C');
+    curY += 56;
+  }
 
-  const qrY = totalBoxY + 72;
-  const qr = generateReceiptQrBits(`${order.orderNumber}|${seal}|${completedAt}`);
-  fillRect(42, qrY, 71, 71, '#FFFFFF');
+  curY += 10;
+  const sumBoxH = 104;
+  fillRect(innerL, curY, innerW, sumBoxH, '#EFEBE0', 0.95);
+  fillRect(innerL, curY, innerW, 1.5, '#D4CCB9');
+  fillRect(innerL, curY + sumBoxH - 1.5, innerW, 1.5, '#D4CCB9');
+
+  const subtotalVal = order.subtotalCents > 0 ? `$${(order.subtotalCents / 100).toFixed(2)}` : 'SETTLED';
+  drawText('SUBTOTAL (USD)', innerL + 18, curY + 16, 11, '#52525B', { bold: true });
+  drawText(subtotalVal, innerR - 18, curY + 16, 12, '#18181B', { align: 'right', bold: true });
+
+  const discountTotal = (order.discountCents || 0) + (order.loyaltyRedeemedCents || 0);
+  if (discountTotal > 0) {
+    drawText(order.promoCode ? `DISCOUNT (${order.promoCode})` : 'LOYALTY / PROMO', innerL + 18, curY + 34, 10, '#059669');
+    drawText(`-$${(discountTotal / 100).toFixed(2)}`, innerR - 18, curY + 34, 11, '#059669', { align: 'right', bold: true });
+  } else {
+    drawText('PROCESSING & DISCORD TICKET', innerL + 18, curY + 34, 10, '#71717A');
+    drawText('$0.00', innerR - 18, curY + 34, 11, '#52525B', { align: 'right' });
+  }
+
+  fillRect(innerL + 16, curY + 52, innerW - 32, 1.5, '#A8A29E');
+  fillRect(innerL + 16, curY + 55, innerW - 32, 1, '#A8A29E');
+
+  drawText('TOTAL PAID (USD)', innerL + 18, curY + 69, 16, '#09090B', { bold: true });
+  const totalStr = order.totalCents > 0 ? `$${(order.totalCents / 100).toFixed(2)}` : 'SETTLED';
+  drawText(totalStr, innerR - 18, curY + 66, 22, '#047857', { align: 'right', bold: true });
+
+  // Tilted Distressed Rubber Ink Stamp
+  {
+    const stampCx = innerL + 380;
+    const stampCy = curY + 46;
+    const angle = -0.19;
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const isComp = order.status === 'COMPLETED' || order.paymentStatus === 'PAID';
+    const [sr, sg, sb] = isComp ? [5, 130, 88] : [37, 99, 235];
+    const hw = 92;
+    const hh = 30;
+
+    for (let py = stampCy - 50; py <= stampCy + 50; py += 1) {
+      for (let px = stampCx - 110; px <= stampCx + 110; px += 1) {
+        const dx = px - stampCx;
+        const dy = py - stampCy;
+        const lx = dx * cosA + dy * sinA;
+        const ly = -dx * sinA + dy * cosA;
+        const ax = Math.abs(lx);
+        const ay = Math.abs(ly);
+        const onOuter = ax <= hw && ay <= hh && (ax >= hw - 2.6 || ay >= hh - 2.6);
+        const onInner = ax <= hw - 5 && ay <= hh - 5 && (ax >= hw - 6.6 || ay >= hh - 6.6);
+        if (!onOuter && !onInner) continue;
+        const speck = Math.imul((px * 92821) ^ (py * 68917), 48271) & 15;
+        if (speck < 3) continue;
+        blendPixel(px, py, sr, sg, sb, 0.72);
+      }
+    }
+
+    const drawRotatedStampText = (txt, localY, sz, boldFlag) => {
+      const tw = measureText(txt, sz, 0.1);
+      let cx = -tw * 0.5;
+      const thick = Math.max(1.2, sz * (boldFlag ? 0.16 : 0.11));
+      for (let i = 0; i < txt.length; i += 1) {
+        const g = RECEIPT_VECTOR_GLYPHS[txt[i]] || RECEIPT_VECTOR_GLYPHS[txt[i].toUpperCase()] || RECEIPT_VECTOR_GLYPHS[' '];
+        for (const poly of g.strokes) {
+          for (let k = 0; k < poly.length - 1; k += 1) {
+            const lx1 = cx + poly[k][0] * sz;
+            const ly1 = localY + poly[k][1] * sz;
+            const lx2 = cx + poly[k + 1][0] * sz;
+            const ly2 = localY + poly[k + 1][1] * sz;
+            drawAaLine(
+              stampCx + lx1 * cosA - ly1 * sinA,
+              stampCy + lx1 * sinA + ly1 * cosA,
+              stampCx + lx2 * cosA - ly2 * sinA,
+              stampCy + lx2 * sinA + ly2 * cosA,
+              thick,
+              sr,
+              sg,
+              sb,
+              0.78
+            );
+          }
+        }
+        if (g.dots) {
+          for (const [dx, dy, dr] of g.dots) {
+            const lx = cx + dx * sz;
+            const ly = localY + dy * sz;
+            drawAaDisc(
+              stampCx + lx * cosA - ly * sinA,
+              stampCy + lx * sinA + ly * cosA,
+              Math.max(0.9, dr * sz),
+              sr,
+              sg,
+              sb,
+              0.78
+            );
+          }
+        }
+        cx += (g.w + 0.1) * sz;
+      }
+    };
+    drawRotatedStampText(isComp ? 'PAID & VERIFIED' : 'VERIFIED ORDER', -14, 14, true);
+    drawRotatedStampText(`${seal} Â· VORTEXSHOP`, 5, 8.5, false);
+  }
+
+  curY += sumBoxH + 22;
+  drawDashedRule(curY, '#BEB7A7');
+  curY += 18;
+
+  const qr = generateReceiptQrBits(`${txnId}|${order.orderNumber}|${seal}|${completedAt}`);
+  const qrSizePx = 21 * 3 + 12;
+  fillRect(innerL, curY, qrSizePx, qrSizePx, '#FFFFFF', 1);
+  fillRect(innerL, curY, qrSizePx, 1, '#D4D4D8');
+  fillRect(innerL, curY + qrSizePx - 1, qrSizePx, 1, '#D4D4D8');
+  fillRect(innerL, curY, 1, qrSizePx, '#D4D4D8');
+  fillRect(innerL + qrSizePx - 1, curY, 1, qrSizePx, '#D4D4D8');
   for (let r = 0; r < qr.length; r += 1) {
     for (let c = 0; c < qr[r].length; c += 1) {
       if (qr[r][c]) {
-        fillRect(46 + c * 3, qrY + 4 + r * 3, 3, 3, '#09090B');
+        fillRect(innerL + 6 + c * 3, curY + 6 + r * 3, 3, 3, '#18181B');
       }
     }
   }
-  drawText(`VERIFIED RECEIPT · ${order.orderNumber} · ${seal}`, 128, qrY + 14, 2, '#18181B');
-  drawText(`ISSUED: ${new Date(completedAt).toUTCString().slice(0, 29)}`, 128, qrY + 40, 2, '#52525B');
+
+  const barWidths = generateBarcodeWidths(`${txnId}|${seal}`);
+  const barScale = 2.6;
+  const totalUnits = barWidths.reduce((s, w) => s + w, 0);
+  const barcodeTotalW = totalUnits * barScale;
+  const barcodeX0 = innerR - barcodeTotalW;
+  let bx = barcodeX0;
+  for (let i = 0; i < barWidths.length; i += 1) {
+    const bw = barWidths[i] * barScale;
+    if (i % 2 === 0) {
+      fillRect(bx, curY + 2, bw, 38, '#18181B');
+    }
+    bx += bw;
+  }
+  drawText(txnId, barcodeX0 + barcodeTotalW * 0.5, curY + 46, 10, '#27272A', { align: 'center', bold: true });
+
+  const infoX = innerL + qrSizePx + 18;
+  drawText(`VERIFIED RECEIPT Â· ${order.orderNumber}`, infoX, curY + 8, 12, '#18181B', { bold: true });
+  drawText(`SEAL: ${seal} Â· AUTHENTICATED`, infoX, curY + 28, 10.5, '#047857', { bold: true });
+  drawText('THANK YOU FOR SHOPPING WITH VORTEXSHOP', infoX, curY + 48, 9.5, '#52525B');
+  drawText(`ISSUED: ${new Date(completedAt).toUTCString().slice(0, 29)}`, infoX, curY + 64, 9.5, '#71717A');
 
   return encodeRgbaPng(width, height, rgba);
 }
@@ -767,16 +1341,16 @@ async function buildV2ItemTrackerContainer({ item, liveProduct, requestedByDisco
 
   const lines = [
     `## ${title}`,
-    `**Category:** ${category}  ·  **Price:** ${formatPriceText(unitPrice, liveProduct)}  ·  **Qty:** \`${item.quantity}\``,
-    `**Total:** ${unitPrice > 0 ? `**${formatCents(lineTotal)}**` : 'Pending Quote'}  ·  **Availability:** ${formatStockText(liveProduct)}`,
+    `**Category:** ${category}  Â·  **Price:** ${formatPriceText(unitPrice, liveProduct)}  Â·  **Qty:** \`${item.quantity}\``,
+    `**Total:** ${unitPrice > 0 ? `**${formatCents(lineTotal)}**` : 'Pending Quote'}  Â·  **Availability:** ${formatStockText(liveProduct)}`,
   ];
   if (liveProduct?.description) {
     lines.push(liveProduct.description.slice(0, 320));
   } else if (unitPrice === 0) {
-    lines.push('Custom item request — middleman or staff will confirm price & delivery here.');
+    lines.push('Custom item request â middleman or staff will confirm price & delivery here.');
   }
   if (requestedByDiscordId) {
-    lines.push(`-# Requested by <@${requestedByDiscordId}> · VortexShop Auto-Tracker`);
+    lines.push(`-# Requested by <@${requestedByDiscordId}> Â· VortexShop Auto-Tracker`);
   }
 
   if (media) {
@@ -846,12 +1420,53 @@ async function buildV2PurchaseTicketContainer({ order, items, buyerNote }) {
   const container = new ContainerBuilder().setAccentColor(statusColor);
 
   const headerLines = [
-    `# VortexShop · Purchase Ticket \`${order.orderNumber}\``,
-    `**Buyer:** ${customerMention}  ·  **Order Status:** \`${order.status}\`  ·  **Payment:** \`${order.paymentStatus}\``,
+    `# VortexShop Â· Purchase Ticket \`${order.orderNumber}\``,
+    `**Buyer:** ${customerMention}  Â·  **Order Status:** \`${order.status}\`  Â·  **Payment:** \`${order.paymentStatus}\``,
     `**Order Total:** ${order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Pending Staff Quote'}`,
+    `**Policy:** \`Buyer Pays First\` (Verify payment before item delivery)`,
   ];
+  if (order.paymentMethod === 'OTHER_PAYMENT') {
+    headerLines.push(`**Payment Method:** \`Other Payment (Custom Ticket Request)\``);
+    if (order.paymentDescription) {
+      headerLines.push(`**Other Payment Details:** ${String(order.paymentDescription).slice(0, 450)}`);
+    }
+  } else if (order.paymentLabel || order.paymentMethod) {
+    headerLines.push(
+      `**Payment Method:** \`${order.paymentLabel || order.paymentMethod}\`${
+        order.paymentVerified ? ' Â· **On-Chain Verified PAID**' : ''
+      }`
+    );
+    if (order.expectedCryptoAmount) {
+      headerLines.push(`**Expected Crypto:** \`${String(order.expectedCryptoAmount).slice(0, 48)}\``);
+    }
+    if ((order.cryptoDiscountCents || 0) > 0) {
+      headerLines.push(
+        `**Crypto Discount:** \`-${formatCents(order.cryptoDiscountCents || 0)}\``
+      );
+    }
+    if (order.paymentWalletAddress) {
+      headerLines.push(`**Pay To Address:** \`${order.paymentWalletAddress}\``);
+    }
+    if (order.paymentTxOrReference) {
+      headerLines.push(`**TX / Reference:** \`${String(order.paymentTxOrReference).slice(0, 180)}\``);
+    }
+    if (order.paymentExplorerUrl) {
+      headerLines.push(`**Explorer Proof:** ${String(order.paymentExplorerUrl).slice(0, 260)}`);
+    }
+  }
   if (buyerNote) {
     headerLines.push(`**Buyer Note:** ${buyerNote.slice(0, 350)}`);
+  }
+
+  const acctAgeDays = getDiscordAccountAgeDays(order.discordId);
+  if (acctAgeDays !== null && acctAgeDays < 14) {
+    headerLines.push(
+      `â ï¸ **ANTI-SCAM GUARD:** Discord account is only **${acctAgeDays} day(s) old**${
+        order.paymentMethod === 'OTHER_PAYMENT'
+          ? ' â verify payment ownership carefully before accepting Other Payment deals!'
+          : ' â new account flag.'
+      }`
+    );
   }
 
   container.addTextDisplayComponents(new TextDisplayBuilder().setContent(headerLines.join('\n')));
@@ -887,8 +1502,8 @@ async function buildV2PurchaseTicketContainer({ order, items, buyerNote }) {
 
     const itemLines = [
       `### ${title}`,
-      `**Category:** ${category}  ·  **Price:** ${formatPriceText(unitPrice, liveProd)}  ·  **Qty:** \`${item.quantity}\``,
-      `**Subtotal:** ${unitPrice > 0 ? `**${formatCents(lineTotal)}**` : 'Quote in Ticket'}  ·  **Stock:** ${formatStockText(liveProd)}`,
+      `**Category:** ${category}  Â·  **Price:** ${formatPriceText(unitPrice, liveProd)}  Â·  **Qty:** \`${item.quantity}\``,
+      `**Subtotal:** ${unitPrice > 0 ? `**${formatCents(lineTotal)}**` : 'Quote in Ticket'}  Â·  **Stock:** ${formatStockText(liveProd)}`,
     ];
     if (liveProd?.description) {
       itemLines.push(`> ${liveProd.description.slice(0, 180)}`);
@@ -914,7 +1529,7 @@ async function buildV2PurchaseTicketContainer({ order, items, buyerNote }) {
       .slice(3, 10)
       .map(
         (i) =>
-          `• **${i.productName}** (${i.categoryName}) × ${i.quantity} — ${
+          `â¢ **${i.productName}** (${i.categoryName}) Ã ${i.quantity} â ${
             i.unitPriceCents > 0 ? formatCents(i.unitPriceCents * i.quantity) : 'Custom'
           }`
       )
@@ -978,7 +1593,7 @@ async function buildV2PurchaseTicketContainer({ order, items, buyerNote }) {
   const staffPing = staffRoleId ? `<@&${staffRoleId}>` : 'Staff';
   container.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(
-      `-# ${staffPing} notified · Live synced with VortexShop Website · Use \`/track <item>\` anytime`
+      `-# ${staffPing} notified Â· Live synced with VortexShop Website Â· Use \`/track <item>\` anytime`
     )
   );
   return { container, files };
@@ -1009,13 +1624,13 @@ async function buildV2CompletionReceiptContainer({
         String(s.productName || '').toLowerCase() === String(item.productName || '').toLowerCase()
     );
     const soldBadge = sale
-      ? ` · **+${sale.quantity} sold** (${matched ? (matched.stock <= 0 ? 'Sold Out' : `Stock left: \`${matched.stock}\``) : 'Synced'})`
+      ? ` Â· **+${sale.quantity} sold** (${matched ? (matched.stock <= 0 ? 'Sold Out' : `Stock left: \`${matched.stock}\``) : 'Synced'})`
       : matched
-        ? ` · Total Sold: \`${matched.salesCount}\` · ${matched.stock <= 0 ? 'Sold Out' : `Stock: \`${matched.stock}\``}`
+        ? ` Â· Total Sold: \`${matched.salesCount}\` Â· ${matched.stock <= 0 ? 'Sold Out' : `Stock: \`${matched.stock}\``}`
         : '';
     const linePrice =
       item.unitPriceCents > 0 ? formatCents(item.unitPriceCents * item.quantity) : 'Agreed Quote';
-    return `• **${item.productName}** × \`${item.quantity}\` — **${linePrice}**${soldBadge}`;
+    return `â¢ **${item.productName}** Ã \`${item.quantity}\` â **${linePrice}**${soldBadge}`;
   });
 
   const media = await collectOrderMediaGallery(
@@ -1052,12 +1667,12 @@ async function buildV2CompletionReceiptContainer({
 
   const headerLines = [
     forBuyerDm
-      ? `# VortexShop · Your Official Purchase Receipt`
-      : `# VortexShop · Official Transaction Receipt`,
+      ? `# VortexShop Â· Your Official Purchase Receipt`
+      : `# VortexShop Â· Official Transaction Receipt`,
     ...(forBuyerDm ? ['Thank you for shopping with **VortexShop**! Here is your verified copy of your completed order receipt.'] : []),
-    `**Receipt ID:** \`${verifyCode}\`  ·  **Order:** \`${order.orderNumber}\`  ·  **Status:** \`COMPLETED\``,
-    `**Buyer:** ${customerMention}  ·  **Staff:** \`${actorName}\``,
-    `**Completed In:** \`${durationLabel}\`  ·  **Total Paid:** ${
+    `**Receipt ID:** \`${verifyCode}\`  Â·  **Order:** \`${order.orderNumber}\`  Â·  **Status:** \`COMPLETED\``,
+    `**Buyer:** ${customerMention}  Â·  **Staff:** \`${actorName}\``,
+    `**Completed In:** \`${durationLabel}\`  Â·  **Total Paid:** ${
       order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Verified Settlement'
     }`,
     ...(ticketChannelId && !forBuyerDm ? [`**Ticket:** <#${ticketChannelId}>`] : []),
@@ -1083,7 +1698,7 @@ async function buildV2CompletionReceiptContainer({
 
   container.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(
-      ['### Itemized Summary & Catalog Sync', ...(itemLines.length > 0 ? itemLines : ['• Verified VortexShop Item'])].join('\n')
+      ['### Itemized Summary & Catalog Sync', ...(itemLines.length > 0 ? itemLines : ['â¢ Verified VortexShop Item'])].join('\n')
     )
   );
 
@@ -1128,7 +1743,7 @@ async function buildV2CompletionReceiptContainer({
 
   container.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(
-      `-# Verified VortexShop Ledger · Issued ${new Date(completedAt).toUTCString()}`
+      `-# Verified VortexShop Ledger Â· Issued ${new Date(completedAt).toUTCString()}`
     )
   );
 
@@ -1144,7 +1759,7 @@ function buildV2SetupPanelContainer() {
   container.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(
       [
-        '# VortexShop — Holiday Purchase & Ticket Vault',
+        '# VortexShop â Holiday Purchase & Ticket Vault',
         'Merry Christmas! Pick any item below or type an item name to open a private order ticket with **live price, stock & image auto-tracking**.',
       ].join('\n')
     )
@@ -1158,7 +1773,7 @@ function buildV2SetupPanelContainer() {
     '### How to Buy Stuff',
     '1. Choose an item from the **Quick-Buy Menu** below, **or** click **Buy / Type Item Name**.',
     '2. VortexShop Bot opens a private ticket channel and sends the **Item Name, Category, Price, Stock & Image** automatically.',
-    '3. Staff confirm payment and deliver right inside your ticket — synced live with the website.',
+    '3. Staff confirm payment and deliver right inside your ticket â synced live with the website.',
     `-# **${activeProducts.length}** active items across **${activeCategories.length}** categories`,
   ].join('\n');
 
@@ -1186,7 +1801,7 @@ function buildV2SetupPanelContainer() {
           new StringSelectMenuOptionBuilder()
             .setLabel(p.name.slice(0, 100))
             .setDescription(
-              `${p.categoryName || 'General'} · ${formatCents(p.priceCents)} · ${
+              `${p.categoryName || 'General'} Â· ${formatCents(p.priceCents)} Â· ${
                 p.stock > 0 ? `${p.stock} in stock` : 'Out of stock'
               }`.slice(0, 100)
             )
@@ -1240,7 +1855,7 @@ function buildV2StockPreviewContainer(query = '') {
 
   container.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(
-      query ? `# VortexShop Stock — "${query}"` : '# VortexShop Live Inventory'
+      query ? `# VortexShop Stock â "${query}"` : '# VortexShop Live Inventory'
     )
   );
   container.addSeparatorComponents(
@@ -1250,7 +1865,7 @@ function buildV2StockPreviewContainer(query = '') {
   for (const p of matched.slice(0, 5)) {
     const text = [
       `**${p.name}** (${p.categoryName || 'General'})`,
-      `Price: **${formatCents(p.priceCents)}** · Stock: \`${p.stock}\` · ${
+      `Price: **${formatCents(p.priceCents)}** Â· Stock: \`${p.stock}\` Â· ${
         p.stock > 0 ? 'In Stock' : 'Out of Stock'
       }`,
     ].join('\n');
@@ -1270,7 +1885,7 @@ function buildV2StockPreviewContainer(query = '') {
   if (matched.length > 5) {
     const more = matched
       .slice(5)
-      .map((p) => `• **${p.name}** (${p.categoryName}) — ${formatCents(p.priceCents)}`)
+      .map((p) => `â¢ **${p.name}** (${p.categoryName}) â ${formatCents(p.priceCents)}`)
       .join('\n');
     container.addTextDisplayComponents(new TextDisplayBuilder().setContent(more));
   }
@@ -1279,7 +1894,7 @@ function buildV2StockPreviewContainer(query = '') {
 
 function buildOpenItemTicketModal(
   customId = 'vs_modal:OPEN_ITEM_TICKET',
-  title = 'VortexShop — Buy / Track Item'
+  title = 'VortexShop â Buy / Track Item'
 ) {
   const modal = new ModalBuilder().setCustomId(customId).setTitle(title);
 
@@ -1319,7 +1934,7 @@ function buildOpenItemTicketModal(
 function buildVouchModal(orderNumber = 'GENERAL') {
   const modal = new ModalBuilder()
     .setCustomId(`vs_modal:VOUCH:${orderNumber}`)
-    .setTitle('VortexShop — Submit Buyer Vouch');
+    .setTitle('VortexShop â Submit Buyer Vouch');
 
   const ratingInput = new TextInputBuilder()
     .setCustomId('rating')
@@ -1362,7 +1977,7 @@ function buildSetupStockInteractiveMessage() {
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
         [
-          '# VortexShop — Stock & Sales Channel Setup',
+          '# VortexShop â Stock & Sales Channel Setup',
           'Pick which Discord channels should receive automatic **Stock Added** alerts and **Sold Item** notifications.',
           `**Stock Added Channel:** ${stockAddedId ? `<#${stockAddedId}>` : '`Not set yet`'}`,
           `**Sold Items Channel:** ${soldLogId ? `<#${soldLogId}>` : '`Not set yet`'}`,
@@ -1406,7 +2021,7 @@ function buildMyOrdersContainer(discordId, username) {
     container.addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
         [
-          `# VortexShop Orders — @${username}`,
+          `# VortexShop Orders â @${username}`,
           'You do not have any orders linked to this Discord account yet.',
           `Run \`/ticket\` or \`${COMMAND_PREFIX}ticket\` to open an order ticket.`,
         ].join('\n')
@@ -1416,17 +2031,17 @@ function buildMyOrdersContainer(discordId, username) {
   }
 
   const lines = myOrders.slice(0, 8).map((o) => {
-    const itemsSummary = (o.items || []).map((i) => `${i.productName} ×${i.quantity}`).join(', ').slice(0, 60);
+    const itemsSummary = (o.items || []).map((i) => `${i.productName} Ã${i.quantity}`).join(', ').slice(0, 60);
     const total = o.totalCents > 0 ? formatCents(o.totalCents) : 'Pending';
-    const ch = o.discordChannelId ? ` · <#${o.discordChannelId}>` : '';
-    return `• \`${o.orderNumber}\` — **${itemsSummary || 'Order'}** · ${total} · \`${o.status}\`${ch}`;
+    const ch = o.discordChannelId ? ` Â· <#${o.discordChannelId}>` : '';
+    return `â¢ \`${o.orderNumber}\` â **${itemsSummary || 'Order'}** Â· ${total} Â· \`${o.status}\`${ch}`;
   });
 
   container.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(
       [
         `# Your VortexShop Orders (${myOrders.length})`,
-        `**Completed:** \`${completed.length}\` · **Lifetime Spend:** **${formatCents(totalSpentCents)}**`,
+        `**Completed:** \`${completed.length}\` Â· **Lifetime Spend:** **${formatCents(totalSpentCents)}**`,
         '',
         ...lines,
       ].join('\n')
@@ -1455,9 +2070,9 @@ function buildPointsContainer(discordId, username) {
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
         [
-          `# VortexShop Rewards — @${username}`,
+          `# VortexShop Rewards â @${username}`,
           `**Loyalty Points:** \`${estimatedPoints.toLocaleString()} pts\` (Worth **${formatCents(Math.floor(estimatedPoints / 100) * 100)}** credit)`,
-          `**Buyer Tier:** \`${tier}\` · **Completed Orders:** \`${myOrders.length}\` · **Spend:** **${formatCents(totalSpentCents)}**`,
+          `**Buyer Tier:** \`${tier}\` Â· **Completed Orders:** \`${myOrders.length}\` Â· **Spend:** **${formatCents(totalSpentCents)}**`,
           ...(profile?.referralCode ? [`**Referral Code:** \`${profile.referralCode}\``] : []),
           ...(!profile
             ? ['', '-# Sign in on the website `/account` page and link Discord to sync live points.']
@@ -1751,6 +2366,14 @@ function createOrderFromDiscordItem({ discordId, discordUsername, itemName, prod
 }
 
 async function createPurchaseTicket(order, buyerNote, syncOrderCreationBack = true) {
+  const cleanBuyerId = String(order.discordId || '').trim();
+  if (cleanBuyerId && state.blacklistedDiscordIds.has(cleanBuyerId)) {
+    return {
+      ticketStatus: 'FAILED',
+      note: 'This Discord ID is blacklisted by Anti-Scam Guard and cannot open purchase tickets.',
+    };
+  }
+
   const enrichedItems = (order.items || []).map((item) => {
     const matched = findBestCatalogProduct(item.productName, item.productId);
     if (!matched) return item;
@@ -1926,7 +2549,7 @@ async function sendNotificationChannelOrderCard({
   );
 
   const itemSummary = items
-    .map((i) => `${i.productName} × ${i.quantity}`)
+    .map((i) => `${i.productName} Ã ${i.quantity}`)
     .join(', ')
     .slice(0, 240);
 
@@ -1936,9 +2559,17 @@ async function sendNotificationChannelOrderCard({
     `### New Purchase Ticket \`${order.orderNumber}\``,
     `**Customer:** ${customerMention}`,
     `**Items:** ${itemSummary || 'Ticket Item'}`,
+    `**Payment:** \`${
+      order.paymentMethod === 'OTHER_PAYMENT'
+        ? 'Other Payment (Custom)'
+        : order.paymentLabel || 'Crypto / Ticket'
+    }\` Â· **Policy:** \`Buyer Pays First\``,
+    ...(order.paymentMethod === 'OTHER_PAYMENT' && order.paymentDescription
+      ? [`**Payment Note:** ${String(order.paymentDescription).slice(0, 180)}`]
+      : []),
     `**Total:** ${
       order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Pending Quote'
-    }${ticketChannelId ? `  ·  **Channel:** <#${ticketChannelId}>` : ''}`,
+    }${ticketChannelId ? `  Â·  **Channel:** <#${ticketChannelId}>` : ''}`,
   ];
 
   const heroMedia = media.entries[0];
@@ -2024,8 +2655,8 @@ async function notifyStockAdded(entries = []) {
       : `### Stock Replenished: ${product.name}`;
     const bodyLines = [
       headline,
-      `**Category:** ${product.categoryName || 'General'}  ·  **Price:** **${formatCents(product.priceCents)}**`,
-      `**Added:** \`+${addedQty}\` unit(s) (was \`${previousStock}\`)  ·  **Live Stock:** \`${product.stock}\` available`,
+      `**Category:** ${product.categoryName || 'General'}  Â·  **Price:** **${formatCents(product.priceCents)}**`,
+      `**Added:** \`+${addedQty}\` unit(s) (was \`${previousStock}\`)  Â·  **Live Stock:** \`${product.stock}\` available`,
     ];
 
     if (media) {
@@ -2086,7 +2717,7 @@ async function notifyItemSold(order, appliedSales = [], actorName = 'Staff') {
         ? 'Sold Out'
         : `${prod.stock} remaining`
       : 'Synced';
-    return `• **${item.productName}** × \`${qty}\` — **${
+    return `â¢ **${item.productName}** Ã \`${qty}\` â **${
       item.unitPriceCents > 0 ? formatCents(item.unitPriceCents * qty) : 'Confirmed'
     }** (${stockInfo})`;
   });
@@ -2094,11 +2725,11 @@ async function notifyItemSold(order, appliedSales = [], actorName = 'Staff') {
   const media = await collectOrderMediaGallery(items, `sold_${String(order.orderNumber || 'ord').replace(/[^a-zA-Z0-9]/g, '')}`);
   const container = new ContainerBuilder().setAccentColor(0xf59e0b);
   const header = [
-    `### Item Sold · Order \`${order.orderNumber}\``,
-    `**Buyer:** ${buyerLabel}  ·  **Handled by:** \`${actorName}\``,
+    `### Item Sold Â· Order \`${order.orderNumber}\``,
+    `**Buyer:** ${buyerLabel}  Â·  **Handled by:** \`${actorName}\``,
     `**Total:** ${order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Verified Settlement'}`,
     '',
-    ...(lines.length > 0 ? lines : ['• Completed VortexShop Order']),
+    ...(lines.length > 0 ? lines : ['â¢ Completed VortexShop Order']),
   ].join('\n');
 
   if (media.entries[0]) {
@@ -2185,9 +2816,9 @@ async function archiveTicketTranscript(channel, order, closedBy) {
       .addTextDisplayComponents(
         new TextDisplayBuilder().setContent(
           [
-            `### Ticket Transcript Saved · \`#${channel.name}\``,
+            `### Ticket Transcript Saved Â· \`#${channel.name}\``,
             `**Order:** ${order ? `\`${order.orderNumber}\` (${order.status})` : 'Support Ticket'}`,
-            `**Closed By:** \`${closedBy}\` · **Messages:** \`${sorted.length}\``,
+            `**Closed By:** \`${closedBy}\` Â· **Messages:** \`${sorted.length}\``,
           ].join('\n')
         )
       );
@@ -2230,7 +2861,7 @@ async function postVouchToChannel(vouch, avatarUrl, syncBack = true) {
   const ch = await guild?.channels.fetch(channelId).catch(() => null);
   if (!ch || !ch.isTextBased()) return false;
 
-  const stars = '★'.repeat(Math.min(5, Math.max(1, vouch.rating))) + '☆'.repeat(Math.max(0, 5 - vouch.rating));
+  const stars = 'â'.repeat(Math.min(5, Math.max(1, vouch.rating))) + 'â'.repeat(Math.max(0, 5 - vouch.rating));
   const buyerTag =
     vouch.discordId && /^\d{15,22}$/.test(vouch.discordId)
       ? `<@${vouch.discordId}>`
@@ -2238,11 +2869,11 @@ async function postVouchToChannel(vouch, avatarUrl, syncBack = true) {
 
   const container = new ContainerBuilder().setAccentColor(0x10b981);
   const content = [
-    `### Verified Buyer Vouch · ${stars} (${vouch.rating}/5)`,
+    `### Verified Buyer Vouch Â· ${stars} (${vouch.rating}/5)`,
     `> "${vouch.comment}"`,
     '',
-    `**Buyer:** ${buyerTag}  ·  **Item:** ${vouch.productName}`,
-    `**Order:** \`${vouch.orderNumber}\`  ·  **Source:** \`${String(vouch.source || 'discord').toUpperCase()}\``,
+    `**Buyer:** ${buyerTag}  Â·  **Item:** ${vouch.productName}`,
+    `**Order:** \`${vouch.orderNumber}\`  Â·  **Source:** \`${String(vouch.source || 'discord').toUpperCase()}\``,
   ].join('\n');
 
   if (avatarUrl && avatarUrl.startsWith('https://')) {
@@ -2292,9 +2923,9 @@ async function sendRestockDmAlerts(product, discordIds = []) {
         .addTextDisplayComponents(
           new TextDisplayBuilder().setContent(
             [
-              `# Wishlist Restock Alert — ${product.name}`,
+              `# Wishlist Restock Alert â ${product.name}`,
               'Good news! An item on your **VortexShop Wishlist** just came back in stock.',
-              `**Price:** **${formatCents(product.priceCents)}**  ·  **Stock Available:** \`${product.stock}\``,
+              `**Price:** **${formatCents(product.priceCents)}**  Â·  **Stock Available:** \`${product.stock}\``,
             ].join('\n')
           )
         )
@@ -2350,7 +2981,7 @@ async function postPromoDropAlert({ title, message, promoCode, product, channelI
     ...(message ? [message] : []),
     ...(promoCode ? [`**Promo Code:** \`${promoCode}\``] : []),
     ...(product
-      ? [`**Featured Item:** **${product.name}** — **${formatCents(product.priceCents)}** (${product.stock} in stock)`]
+      ? [`**Featured Item:** **${product.name}** â **${formatCents(product.priceCents)}** (${product.stock} in stock)`]
       : []),
   ];
 
@@ -2410,8 +3041,8 @@ function buildGiveawayContainer(gw) {
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
         [
-          ended ? `# Giveaway Ended — ${gw.prize}` : `# VortexShop Giveaway — ${gw.prize}`,
-          `**Winners:** \`${gw.winnerCount}\`  ·  **Entries:** \`${gw.entries.length}\``,
+          ended ? `# Giveaway Ended â ${gw.prize}` : `# VortexShop Giveaway â ${gw.prize}`,
+          `**Winners:** \`${gw.winnerCount}\`  Â·  **Entries:** \`${gw.entries.length}\``,
           `**Hosted by:** ${gw.hostDiscordId ? `<@${gw.hostDiscordId}>` : gw.hostName}`,
           winnerLine,
         ].join('\n')
@@ -2478,12 +3109,12 @@ function buildFlashSaleContainer(sale) {
       new TextDisplayBuilder().setContent(
         [
           ended
-            ? `# Flash Sale Ended — ${sale.productName}`
-            : `# FLASH SALE (${sale.discountPercent}% OFF) — ${sale.productName}`,
+            ? `# Flash Sale Ended â ${sale.productName}`
+            : `# FLASH SALE (${sale.discountPercent}% OFF) â ${sale.productName}`,
           `**Flash Price:** **${formatCents(sale.flashPriceCents)}** ~~${formatCents(sale.originalPriceCents)}~~`,
           ended
             ? `**Total Claimed:** \`${sale.claimedCount}\``
-            : `**Ends:** <t:${endsUnix}:R>  ·  **Claimed:** \`${sale.claimedCount}\``,
+            : `**Ends:** <t:${endsUnix}:R>  Â·  **Claimed:** \`${sale.claimedCount}\``,
         ].join('\n')
       )
     );
@@ -2652,7 +3283,7 @@ async function createSupportTicketChannel(discordUserId, username) {
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
         [
-          '# VortexShop · Support Ticket',
+          '# VortexShop Â· Support Ticket',
           `Welcome <@${discordUserId}>. A verified staff member or middleman will assist you shortly.`,
           'Want to track or buy an item inside this ticket? Click **Track / Pull Item Card** below or type `/track <item>`.',
         ].join('\n')
@@ -2693,6 +3324,72 @@ async function createSupportTicketChannel(discordUserId, username) {
 let syncBusy = false;
 let lastIdleCheckAt = 0;
 
+async function postPaymentProofToTicketChannel(payload) {
+  if (!payload?.channelId || !client.isReady()) return false;
+  try {
+    const channel = await client.channels.fetch(payload.channelId).catch(() => null);
+    if (!channel || !channel.isTextBased()) return false;
+    const staffRoleId = getCfg('staffRoleId');
+    const staffPing = staffRoleId ? `<@&${staffRoleId}>` : '**Staff**';
+    const buyerMention = /^\d{15,22}$/.test(String(payload.discordId || ''))
+      ? `<@${payload.discordId}>`
+      : 'Buyer';
+    const proofContainer = new ContainerBuilder().setAccentColor(0x10b981);
+    const lines = [
+      `## On-Chain Payment Verified Â· \`${payload.orderNumber || 'ORDER'}\``,
+      `${staffPing} â ${buyerMention}'s crypto payment has been **verified on-chain** and marked **PAID**. Ready for delivery!`,
+      `**Network:** \`${payload.chainLabel || 'Crypto'}\``,
+      ...(payload.amountDetected ? [`**Verified Amount:** \`${payload.amountDetected}\``] : []),
+      ...(payload.txHash ? [`**TX Hash:** \`${String(payload.txHash).slice(0, 140)}\``] : []),
+      ...(payload.explorerUrl ? [`**Explorer Link:** ${payload.explorerUrl}`] : []),
+    ];
+    proofContainer.addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(lines.join('\n'))
+    );
+    await channel.send({
+      components: [proofContainer],
+      flags: MessageFlags.IsComponentsV2,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function sendVaultDeliveryDmToBuyer(payload) {
+  if (!payload?.discordId || !Array.isArray(payload.items) || payload.items.length === 0 || !client.isReady()) {
+    return false;
+  }
+  const cleanId = String(payload.discordId).trim();
+  if (!/^\d{15,22}$/.test(cleanId)) return false;
+  try {
+    const user = await client.users.fetch(cleanId).catch(() => null);
+    if (!user) return false;
+    const vaultContainer = new ContainerBuilder().setAccentColor(0x10b981);
+    const lines = [
+      `## Instant Digital Delivery Â· \`${payload.orderNumber || 'ORDER'}\``,
+      `Your crypto payment was confirmed! Here are your unlocked items from the VortexShop Digital Vault:`,
+    ];
+    for (const item of payload.items) {
+      lines.push(`\n**${item.productName}**`);
+      for (const val of item.values || []) {
+        lines.push(`\`${val}\``);
+      }
+    }
+    lines.push(`\n-# You can also view & copy these anytime inside **My Orders** on VortexShop.`);
+    vaultContainer.addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(lines.join('\n').slice(0, 3900))
+    );
+    await user.send({
+      components: [vaultContainer],
+      flags: MessageFlags.IsComponentsV2,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function processBridgeEvents(events = []) {
   if (!events.length || !client.isReady()) return;
   const processedIds = [];
@@ -2710,6 +3407,10 @@ async function processBridgeEvents(events = []) {
         await postVouchToChannel(p.vouch, undefined, false);
       } else if (evt.type === 'PROMO_DROP' && p.title) {
         await postPromoDropAlert(p);
+      } else if (evt.type === 'PAYMENT_PROOF_POST' && p.channelId) {
+        await postPaymentProofToTicketChannel(p);
+      } else if (evt.type === 'VAULT_DELIVERY_DM' && p.discordId && Array.isArray(p.items)) {
+        await sendVaultDeliveryDmToBuyer(p);
       }
       processedIds.push(evt.id);
     } catch (err) {
@@ -2792,7 +3493,7 @@ async function runBotBackgroundTasks() {
         const buyerPing = /^\d{15,22}$/.test(String(order.discordId || '')) ? `<@${order.discordId}>` : 'Buyer';
         const staffPing = staffRoleId ? `<@&${staffRoleId}>` : 'Staff';
         await ch
-          .send(`Friendly reminder: ${buyerPing} / ${staffPing} — this ticket has had no new messages for **${idleHours}+ hours**. Reply to proceed or run \`${COMMAND_PREFIX}close\` if finished.`)
+          .send(`Friendly reminder: ${buyerPing} / ${staffPing} â this ticket has had no new messages for **${idleHours}+ hours**. Reply to proceed or run \`${COMMAND_PREFIX}close\` if finished.`)
           .catch(() => {});
         act.lastRemindedAt = new Date(now).toISOString();
         state.ticketActivity[order.discordChannelId] = act;
@@ -2818,6 +3519,11 @@ async function syncWithWebsite() {
     }
     if (Array.isArray(data.userProfiles)) {
       state.userProfiles = data.userProfiles;
+    }
+    if (Array.isArray(data.blacklistedDiscordIds)) {
+      state.blacklistedDiscordIds = new Set(
+        data.blacklistedDiscordIds.map((id) => String(id).trim()).filter(Boolean)
+      );
     }
 
     const newlyCompletedOrders = [];
@@ -2866,6 +3572,55 @@ async function syncWithWebsite() {
   }
 }
 
+let lastMetricsPushAt = 0;
+
+async function pushGuildMetricsToBridge(force = false) {
+  if (!WEBSITE_URL || !VORTEX_BRIDGE_SECRET || !client?.isReady()) return;
+  const now = Date.now();
+  if (!force && now - lastMetricsPushAt < 25_000) return;
+  lastMetricsPushAt = now;
+  try {
+    const guild = await getTargetGuild();
+    if (!guild) return;
+    const withCounts = await guild.fetch({ withCounts: true }).catch(() => guild);
+    const tktCat = getCfg('ticketCategoryId');
+    const channels = guild.channels.cache;
+    const textChannelsCount = channels.filter(
+      (c) => c.type === ChannelType.GuildText || c.type === ChannelType.GuildAnnouncement
+    ).size;
+    const voiceChannelsCount = channels.filter(
+      (c) => c.type === ChannelType.GuildVoice || c.type === ChannelType.GuildStageVoice
+    ).size;
+    const liveTicketChannelsCount = channels.filter(
+      (c) =>
+        (c.type === ChannelType.GuildText || c.type === ChannelType.GuildAnnouncement) &&
+        (String(c.name || '').toLowerCase().startsWith('ticket-') || (tktCat && c.parentId === tktCat))
+    ).size;
+
+    await bridgeRequest('/api/bot-bridge/metrics', 'POST', {
+      guildId: withCounts.id,
+      guildName: withCounts.name,
+      description: withCounts.description || null,
+      memberCount: withCounts.approximateMemberCount ?? withCounts.memberCount ?? 0,
+      onlineMemberCount: withCounts.approximatePresenceCount ?? 0,
+      liveTicketChannelsCount,
+      textChannelsCount,
+      voiceChannelsCount,
+      rolesCount: Math.max(0, guild.roles.cache.size - 1),
+      boostLevel: withCounts.premiumTier ?? 0,
+      boostCount: withCounts.premiumSubscriptionCount ?? 0,
+      iconUrl: withCounts.iconURL({ size: 256 }) || null,
+      bannerUrl: withCounts.bannerURL({ size: 1024 }) || null,
+      splashUrl: withCounts.splashURL({ size: 1024 }) || null,
+      vanityUrlCode: withCounts.vanityURLCode || null,
+      verified: Boolean(withCounts.verified),
+      partnered: Boolean(withCounts.partnered),
+    });
+  } catch {
+    // Non-fatal metrics telemetry
+  }
+}
+
 // ============================================================================
 // EVENT HANDLERS
 // ============================================================================
@@ -2891,7 +3646,9 @@ activeClient.once('clientReady', async () => {
   }
 
   await syncWithWebsite();
+  await pushGuildMetricsToBridge(true);
   setInterval(syncWithWebsite, SYNC_INTERVAL_MS);
+  setInterval(() => pushGuildMetricsToBridge(false), 30_000);
   setInterval(runBotBackgroundTasks, 15_000);
 });
 
@@ -2929,18 +3686,18 @@ activeClient.on('messageCreate', async (message) => {
         .addTextDisplayComponents(
           new TextDisplayBuilder().setContent(
             [
-              `# VortexShop Bot — Commands (Prefix \`${COMMAND_PREFIX}\` & \`/\`)`,
-              `• \`${COMMAND_PREFIX}ticket <item>\` — Open a private purchase ticket & auto-track an item`,
-              `• \`${COMMAND_PREFIX}track <item>\` — Post a V2 item card with price, stock, image & Buy button`,
-              `• \`${COMMAND_PREFIX}stock [query]\` — Browse live inventory with instant Buy buttons`,
-              `• \`${COMMAND_PREFIX}order <order_id>\` / \`${COMMAND_PREFIX}myorders\` — Check order details or history`,
-              `• \`${COMMAND_PREFIX}points\` — View your loyalty points, buyer tier & referral code`,
-              `• \`${COMMAND_PREFIX}vouch [1-5] <review>\` — Post a verified buyer review to #vouches`,
-              `• \`${COMMAND_PREFIX}close\` — Save chat transcript & close the active ticket channel`,
-              `• \`${COMMAND_PREFIX}setup\` / \`${COMMAND_PREFIX}setup-stock [#added #sold]\` *(Staff)* — Panels & stock channels`,
-              `• \`${COMMAND_PREFIX}drop <title | msg | CODE>\` *(Staff)* — Post promo drop alert`,
-              `• \`${COMMAND_PREFIX}giveaway [mins] [winners] <prize>\` / \`${COMMAND_PREFIX}flashsale <pct> <mins> <item>\` *(Staff)*`,
-              `• \`${COMMAND_PREFIX}addstaff @user\` / \`${COMMAND_PREFIX}remove @user\` / \`${COMMAND_PREFIX}status\` *(Staff)*`,
+              `# VortexShop Bot â Commands (Prefix \`${COMMAND_PREFIX}\` & \`/\`)`,
+              `â¢ \`${COMMAND_PREFIX}ticket <item>\` â Open a private purchase ticket & auto-track an item`,
+              `â¢ \`${COMMAND_PREFIX}track <item>\` â Post a V2 item card with price, stock, image & Buy button`,
+              `â¢ \`${COMMAND_PREFIX}stock [query]\` â Browse live inventory with instant Buy buttons`,
+              `â¢ \`${COMMAND_PREFIX}order <order_id>\` / \`${COMMAND_PREFIX}myorders\` â Check order details or history`,
+              `â¢ \`${COMMAND_PREFIX}points\` â View your loyalty points, buyer tier & referral code`,
+              `â¢ \`${COMMAND_PREFIX}vouch [1-5] <review>\` â Post a verified buyer review to #vouches`,
+              `â¢ \`${COMMAND_PREFIX}close\` â Save chat transcript & close the active ticket channel`,
+              `â¢ \`${COMMAND_PREFIX}setup\` / \`${COMMAND_PREFIX}setup-stock [#added #sold]\` *(Staff)* â Panels & stock channels`,
+              `â¢ \`${COMMAND_PREFIX}drop <title | msg | CODE>\` *(Staff)* â Post promo drop alert`,
+              `â¢ \`${COMMAND_PREFIX}giveaway [mins] [winners] <prize>\` / \`${COMMAND_PREFIX}flashsale <pct> <mins> <item>\` *(Staff)*`,
+              `â¢ \`${COMMAND_PREFIX}addstaff @user\` / \`${COMMAND_PREFIX}remove @user\` / \`${COMMAND_PREFIX}status\` *(Staff)*`,
             ].join('\n')
           )
         );
@@ -3091,14 +3848,14 @@ activeClient.on('messageCreate', async (message) => {
             [
               `## VortexShop Order \`${order.orderNumber}\``,
               `**Customer:** <@${order.discordId}> (${order.discordUsername})`,
-              `**Status:** \`${order.status}\` · **Total:** ${
+              `**Status:** \`${order.status}\` Â· **Total:** ${
                 order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Pending Quote'
               }`,
               '',
               '**Items:**',
               ...order.items.map(
                 (i) =>
-                  `• **${i.productName}** (${i.categoryName}) × ${i.quantity} — ${
+                  `â¢ **${i.productName}** (${i.categoryName}) Ã ${i.quantity} â ${
                     i.unitPriceCents > 0 ? formatCents(i.unitPriceCents * i.quantity) : 'Custom'
                   }`
               ),
@@ -3183,9 +3940,9 @@ activeClient.on('messageCreate', async (message) => {
       saveLocalState();
       await bridgeRequest('/api/bot-bridge/config', 'POST', patch);
       await message.reply(
-        `Saved stock announcement routing — **Stock Added:** ${
+        `Saved stock announcement routing â **Stock Added:** ${
           getCfg('stockAddedChannelId') ? `<#${getCfg('stockAddedChannelId')}>` : '`Unchanged`'
-        } · **Sold Items:** ${
+        } Â· **Sold Items:** ${
           getCfg('soldLogChannelId') ? `<#${getCfg('soldLogChannelId')}>` : '`Unchanged`'
         }.`
       );
@@ -3329,9 +4086,9 @@ activeClient.on('messageCreate', async (message) => {
           new TextDisplayBuilder().setContent(
             [
               '## VortexShop Self-Hosted Bot Telemetry',
-              `**Status:** \`ONLINE\` · **Prefix:** \`${COMMAND_PREFIX}\` · **Guild:** ${guild?.name || 'Unlinked'}`,
-              `**Active Tickets:** \`${activeTickets}\` · **Synced Items:** \`${state.products.length}\``,
-              `**Stock Channels:** Added ${getCfg('stockAddedChannelId') ? `<#${getCfg('stockAddedChannelId')}>` : '`Not Set`'} · Sold ${getCfg('soldLogChannelId') ? `<#${getCfg('soldLogChannelId')}>` : '`Not Set`'}`,
+              `**Status:** \`ONLINE\` Â· **Prefix:** \`${COMMAND_PREFIX}\` Â· **Guild:** ${guild?.name || 'Unlinked'}`,
+              `**Active Tickets:** \`${activeTickets}\` Â· **Synced Items:** \`${state.products.length}\``,
+              `**Stock Channels:** Added ${getCfg('stockAddedChannelId') ? `<#${getCfg('stockAddedChannelId')}>` : '`Not Set`'} Â· Sold ${getCfg('soldLogChannelId') ? `<#${getCfg('soldLogChannelId')}>` : '`Not Set`'}`,
               `**Website Bridge:** ${WEBSITE_URL ? `\`${WEBSITE_URL}\`` : '`Local Offline Mode`'}`,
             ].join('\n')
           )
@@ -3414,7 +4171,7 @@ activeClient.on('interactionCreate', async (interaction) => {
       await interaction
         .respond(
           matches.map((p) => ({
-            name: `${p.name} — ${formatCents(p.priceCents)} (${
+            name: `${p.name} â ${formatCents(p.priceCents)} (${
               p.stock > 0 ? `${p.stock} left` : 'Out'
             })`.slice(0, 100),
             value: p.name.slice(0, 100),
@@ -3484,17 +4241,17 @@ activeClient.on('interactionCreate', async (interaction) => {
           .addTextDisplayComponents(
             new TextDisplayBuilder().setContent(
               [
-                '# VortexShop Bot — Command Reference',
-                '• `/ticket [item]` — Open a private purchase ticket & auto-track an item',
-                '• `/track <item>` — Post a V2 item card with price, stock, image & Buy button',
-                '• `/stock [query]` — Browse live inventory with instant Buy buttons',
-                '• `/order <order_id>` / `/myorders` — Inspect order details or history',
-                '• `/points` — Check loyalty points, VIP tier & referral code',
-                '• `/vouch` — Submit a verified buyer review into #vouches',
-                '• `/close` — Archive transcript and close active ticket channel',
-                '• `/setup` / `/setup-stock` *(Staff)* — Deploy panels & configure stock/sold channels',
-                '• `/drop` / `/giveaway` / `/flashsale` *(Staff)* — Announcements & timed drops',
-                '• `/addstaff` / `/remove` / `/status` *(Staff)* — Ticket members & telemetry',
+                '# VortexShop Bot â Command Reference',
+                'â¢ `/ticket [item]` â Open a private purchase ticket & auto-track an item',
+                'â¢ `/track <item>` â Post a V2 item card with price, stock, image & Buy button',
+                'â¢ `/stock [query]` â Browse live inventory with instant Buy buttons',
+                'â¢ `/order <order_id>` / `/myorders` â Inspect order details or history',
+                'â¢ `/points` â Check loyalty points, VIP tier & referral code',
+                'â¢ `/vouch` â Submit a verified buyer review into #vouches',
+                'â¢ `/close` â Archive transcript and close active ticket channel',
+                'â¢ `/setup` / `/setup-stock` *(Staff)* â Deploy panels & configure stock/sold channels',
+                'â¢ `/drop` / `/giveaway` / `/flashsale` *(Staff)* â Announcements & timed drops',
+                'â¢ `/addstaff` / `/remove` / `/status` *(Staff)* â Ticket members & telemetry',
               ].join('\n')
             )
           );
@@ -3634,14 +4391,14 @@ activeClient.on('interactionCreate', async (interaction) => {
               [
                 `## VortexShop Order \`${order.orderNumber}\``,
                 `**Customer:** <@${order.discordId}> (${order.discordUsername})`,
-                `**Status:** \`${order.status}\` · **Total:** ${
+                `**Status:** \`${order.status}\` Â· **Total:** ${
                   order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Pending Quote'
                 }`,
                 '',
                 '**Items:**',
                 ...order.items.map(
                   (i) =>
-                    `• **${i.productName}** (${i.categoryName}) × ${i.quantity} — ${
+                    `â¢ **${i.productName}** (${i.categoryName}) Ã ${i.quantity} â ${
                       i.unitPriceCents > 0 ? formatCents(i.unitPriceCents * i.quantity) : 'Custom'
                     }`
                 ),
@@ -3709,9 +4466,9 @@ activeClient.on('interactionCreate', async (interaction) => {
         saveLocalState();
         await bridgeRequest('/api/bot-bridge/config', 'POST', patch);
         await interaction.editReply(
-          `Saved stock routing — **Stock Added:** ${
+          `Saved stock routing â **Stock Added:** ${
             getCfg('stockAddedChannelId') ? `<#${getCfg('stockAddedChannelId')}>` : '`Unchanged`'
-          } · **Sold Items:** ${
+          } Â· **Sold Items:** ${
             getCfg('soldLogChannelId') ? `<#${getCfg('soldLogChannelId')}>` : '`Unchanged`'
           }.`
         );
@@ -3790,9 +4547,9 @@ activeClient.on('interactionCreate', async (interaction) => {
             new TextDisplayBuilder().setContent(
               [
                 '## VortexShop Self-Hosted Bot Telemetry',
-                `**Status:** \`ONLINE\` · **Guild:** ${guild?.name || 'Unlinked'}`,
-                `**Active Tickets:** \`${activeTickets}\` · **Synced Items:** \`${state.products.length}\``,
-                `**Stock Channels:** Added ${getCfg('stockAddedChannelId') ? `<#${getCfg('stockAddedChannelId')}>` : '`Not Set`'} · Sold ${getCfg('soldLogChannelId') ? `<#${getCfg('soldLogChannelId')}>` : '`Not Set`'}`,
+                `**Status:** \`ONLINE\` Â· **Guild:** ${guild?.name || 'Unlinked'}`,
+                `**Active Tickets:** \`${activeTickets}\` Â· **Synced Items:** \`${state.products.length}\``,
+                `**Stock Channels:** Added ${getCfg('stockAddedChannelId') ? `<#${getCfg('stockAddedChannelId')}>` : '`Not Set`'} Â· Sold ${getCfg('soldLogChannelId') ? `<#${getCfg('soldLogChannelId')}>` : '`Not Set`'}`,
                 `**Website Bridge:** ${WEBSITE_URL ? `\`${WEBSITE_URL}\`` : '`Local Offline Mode`'}`,
               ].join('\n')
             )
@@ -4045,7 +4802,7 @@ activeClient.on('interactionCreate', async (interaction) => {
         order.totalCents = sale.flashPriceCents;
         const result = await createPurchaseTicket(
           order,
-          `Flash Sale (${sale.discountPercent}% OFF · ${formatCents(sale.flashPriceCents)})`,
+          `Flash Sale (${sale.discountPercent}% OFF Â· ${formatCents(sale.flashPriceCents)})`,
           true
         );
         await interaction.editReply(
@@ -4134,7 +4891,7 @@ activeClient.on('interactionCreate', async (interaction) => {
           const ch = interaction.channel;
           if (ch) {
             await archiveTicketTranscript(ch, linkedOrder, interaction.user.username).catch(() => {});
-            await ch.send('Ticket closed by staff. Transcript archived — deleting channel in 3 seconds...').catch(() => {});
+            await ch.send('Ticket closed by staff. Transcript archived â deleting channel in 3 seconds...').catch(() => {});
             setTimeout(() => ch.delete('Ticket closed by staff').catch(() => {}), 3000);
           }
           return;
@@ -4227,7 +4984,7 @@ activeClient.on('interactionCreate', async (interaction) => {
           newStatus === 'COMPLETED'
             ? receiptTargets.length > 0
               ? ` Receipt sent to ${receiptTargets.join(', ')}.${
-                  !receiptDelivery?.buyerDmSent ? ' (Buyer DM unavailable — DMs may be closed.)' : ''
+                  !receiptDelivery?.buyerDmSent ? ' (Buyer DM unavailable â DMs may be closed.)' : ''
                 }`
               : ''
             : '';
@@ -4318,4 +5075,3 @@ async function startBot(withMessageContent = true) {
 }
 
 startBot(true);
-            

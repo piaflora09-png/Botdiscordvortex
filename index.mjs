@@ -1540,25 +1540,222 @@ async function createExchangeTicketChannel(exchange, syncChannelBack = true) {
   return { channelId: channel.id, channelUrl };
 }
 
-async function sendExchangeCompletionDm(exchange) {
+const STANDALONE_CHAIN_LABELS = {
+  CRYPTO_BTC: 'Bitcoin (BTC)',
+  CRYPTO_ETH: 'Ethereum (ETH)',
+  CRYPTO_SOL: 'Solana (SOL)',
+  CRYPTO_BNB: 'BNB Smart Chain (BSC)',
+  CRYPTO_TRON: 'TRON (TRC-20)',
+  CRYPTO_POLYGON: 'Polygon (POL)',
+  CRYPTO_HYPERLIQUID: 'Hyperliquid',
+};
+
+function buildV2CryptoExchangeReceiptContainer({
+  exchange,
+  actorName = 'VortexShop Crypto Desk',
+  sendChainLabel,
+  receiveChainLabel,
+  forBuyerDm = false,
+  filePrefix = 'exrcpt',
+}) {
+  const completedAt = exchange.completedAt || exchange.updatedAt || new Date().toISOString();
+  const durationLabel = formatDurationCompact(exchange.createdAt, completedAt);
+  const verifyCode = computeReceiptVerificationCode(exchange.exchangeNumber, exchange.createdAt);
+  const hasDiscordId = /^\d{15,22}$/.test(String(exchange.discordId || ''));
+  const memberLabel = hasDiscordId
+    ? `<@${exchange.discordId}> (${exchange.discordUsername || exchange.customerName || 'Member'})`
+    : exchange.discordUsername || exchange.customerName || 'Verified Member';
+
+  const sendLabel =
+    sendChainLabel || STANDALONE_CHAIN_LABELS[exchange.sendChainId] || exchange.sendAsset;
+  const receiveLabel =
+    receiveChainLabel || STANDALONE_CHAIN_LABELS[exchange.receiveChainId] || exchange.receiveAsset;
+
+  const safeExTag = String(exchange.exchangeNumber || 'exchange').replace(/[^a-zA-Z0-9_-]/g, '') || 'exchange';
+  const receiptFilename = `${filePrefix}-Crypto-Receipt-${safeExTag}.png`;
+  const files = [];
+
+  try {
+    const pngBuf = renderCompletionReceiptPngBuffer({
+      order: {
+        id: exchange.id,
+        orderNumber: exchange.exchangeNumber,
+        customerName: exchange.customerName || exchange.discordUsername || 'Verified Member',
+        discordId: exchange.discordId,
+        discordUsername: exchange.discordUsername || exchange.customerName || 'Verified Member',
+        items: [
+          {
+            productId: 'crypto_exchange',
+            productName: `${formatCryptoPrecision(exchange.sendAmount, exchange.sendAsset)} ${exchange.sendAsset} -> ${formatCryptoPrecision(exchange.receiveAmount, exchange.receiveAsset)} ${exchange.receiveAsset}`,
+            categoryName: `Auto Fee ${Number(exchange.serviceFeePercent).toFixed(2)}%`,
+            unitPriceCents: exchange.sendUsdCents,
+            quantity: 1,
+          },
+        ],
+        subtotalCents: exchange.sendUsdCents,
+        discountCents: exchange.feeUsdCents,
+        totalCents: exchange.netReceiveUsdCents,
+        status: 'COMPLETED',
+        paymentStatus: 'PAID',
+        createdAt: exchange.createdAt,
+        completedAt,
+      },
+      appliedSales: [],
+      actorName,
+    });
+    files.push(new AttachmentBuilder(pngBuf, { name: receiptFilename }));
+  } catch {
+    // Non-fatal fallback
+  }
+
+  const txLine = exchange.txHash
+    ? `**TX Ref:** \`${String(exchange.txHash).slice(0, 22)}${String(exchange.txHash).length > 22 ? '...' : ''}\`${
+        exchange.explorerUrl ? ` · [Explorer](${exchange.explorerUrl})` : ''
+      }`
+    : null;
+
+  const container = new ContainerBuilder()
+    .setAccentColor(0x10b981)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        [
+          forBuyerDm
+            ? `# VortexShop · Your Official Crypto Receipt`
+            : `# VortexShop · Crypto Transaction Receipt`,
+          ...(forBuyerDm
+            ? ['Your crypto swap has been verified and settled. Here is your official transaction receipt.']
+            : []),
+          `**Receipt ID:** \`${verifyCode}\`  ·  **Exchange:** \`${exchange.exchangeNumber}\`  ·  **Status:** \`COMPLETED\``,
+          `**Member:** ${memberLabel}  ·  **Processed by:** \`${actorName}\``,
+          `**Settled In:** \`${durationLabel}\`  ·  **Auto Service Fee:** \`${Number(exchange.serviceFeePercent).toFixed(2)}%\` (**${formatCents(exchange.feeUsdCents)}**)`,
+          `**Sent:** \`${formatCryptoPrecision(exchange.sendAmount, exchange.sendAsset)} ${exchange.sendAsset}\` (**${formatCents(exchange.sendUsdCents)}** via \`${sendLabel}\`)`,
+          `**Delivered:** \`${formatCryptoPrecision(exchange.receiveAmount, exchange.receiveAsset)} ${exchange.receiveAsset}\` (**${formatCents(exchange.netReceiveUsdCents)}** via \`${receiveLabel}\`)`,
+          ...(exchange.payoutAddress ? [`**Payout Wallet:** \`${exchange.payoutAddress}\``] : []),
+          ...(txLine ? [txLine] : []),
+        ].join('\n')
+      )
+    );
+
+  if (files.length > 0) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(
+        new MediaGalleryItemBuilder()
+          .setURL(`attachment://${receiptFilename}`)
+          .setDescription(`Crypto Exchange Receipt ${exchange.exchangeNumber} (${verifyCode})`)
+      )
+    );
+  }
+
+  if (WEBSITE_URL) {
+    container.addActionRowComponents(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setLabel('Open Crypto Swap Desk')
+          .setStyle(ButtonStyle.Link)
+          .setURL(`${WEBSITE_URL.replace(/\/$/, '')}/exchange`)
+      )
+    );
+  }
+
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(
+      `-# Verified VortexShop Crypto Desk · Issued ${new Date(completedAt).toUTCString()}`
+    )
+  );
+
+  return { container, files };
+}
+
+async function dispatchExchangeCompletionReceipts({
+  exchange,
+  actorName = 'VortexShop Crypto Desk',
+  ticketChannel = null,
+  skipTicketChannel = false,
+}) {
+  if (!exchange || !client.isReady()) return;
+  const allowedMentions = /^\d{15,22}$/.test(String(exchange.discordId || ''))
+    ? { users: [String(exchange.discordId)] }
+    : undefined;
+
+  if (!skipTicketChannel) {
+    let ch = ticketChannel;
+    if (!ch && exchange.discordChannelId) {
+      ch = await client.channels.fetch(exchange.discordChannelId).catch(() => null);
+    }
+    if (ch && ch.isTextBased?.()) {
+      try {
+        const ticketBuilt = buildV2CryptoExchangeReceiptContainer({
+          exchange,
+          actorName,
+          forBuyerDm: false,
+          filePrefix: 'ex_tkt',
+        });
+        await ch.send({
+          components: [ticketBuilt.container],
+          files: ticketBuilt.files.length > 0 ? ticketBuilt.files : undefined,
+          flags: MessageFlags.IsComponentsV2,
+          allowedMentions,
+        });
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  const guild = await getTargetGuild();
+  if (guild) {
+    const feedChannels = Array.from(
+      new Set(
+        [
+          getCfg('autoTxChannelId'),
+          getCfg('soldLogChannelId'),
+          getCfg('orderNotificationChannelId'),
+        ].filter(
+          (id) => Boolean(id && /^\d{15,22}$/.test(String(id)) && id !== exchange.discordChannelId && id !== ticketChannel?.id)
+        )
+      )
+    );
+    for (const channelId of feedChannels) {
+      try {
+        const targetCh = await guild.channels.fetch(channelId).catch(() => null);
+        if (!targetCh || !targetCh.isTextBased?.()) continue;
+        const chBuilt = buildV2CryptoExchangeReceiptContainer({
+          exchange,
+          actorName,
+          forBuyerDm: false,
+          filePrefix: 'ex_ch',
+        });
+        await targetCh.send({
+          components: [chBuilt.container],
+          files: chBuilt.files.length > 0 ? chBuilt.files : undefined,
+          flags: MessageFlags.IsComponentsV2,
+          allowedMentions,
+        });
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  await sendExchangeCompletionDm(exchange, actorName);
+}
+
+async function sendExchangeCompletionDm(exchange, actorName = 'VortexShop Crypto Desk') {
   if (!exchange?.discordId || !/^\d{15,22}$/.test(String(exchange.discordId))) return;
   try {
     const user = await client.users.fetch(exchange.discordId).catch(() => null);
     if (!user) return;
-    const dmCard = new ContainerBuilder()
-      .setAccentColor(0x10b981)
-      .addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-          [
-            `# Crypto Swap Completed · \`${exchange.exchangeNumber}\``,
-            `**Swapped:** \`${formatCryptoPrecision(exchange.sendAmount, exchange.sendAsset)} ${exchange.sendAsset}\` (**${formatCents(exchange.sendUsdCents)}**)`,
-            `**Delivered:** \`${formatCryptoPrecision(exchange.receiveAmount, exchange.receiveAsset)} ${exchange.receiveAsset}\``,
-            `**Payout Wallet:** \`${exchange.payoutAddress}\``,
-            `**Service Fee:** \`${Number(exchange.serviceFeePercent).toFixed(2)}%\` (${formatCents(exchange.feeUsdCents)})`,
-          ].join('\n')
-        )
-      );
-    await user.send({ components: [dmCard], flags: MessageFlags.IsComponentsV2 });
+    const dmBuilt = buildV2CryptoExchangeReceiptContainer({
+      exchange,
+      actorName,
+      forBuyerDm: true,
+      filePrefix: 'ex_dm',
+    });
+    await user.send({
+      components: [dmBuilt.container],
+      files: dmBuilt.files.length > 0 ? dmBuilt.files : undefined,
+      flags: MessageFlags.IsComponentsV2,
+    });
   } catch {
     // ignore DM closed errors
   }
@@ -2407,7 +2604,16 @@ async function runStandaloneAutoTx(opts = {}) {
 
   standaloneAutoTxBusy = true;
   try {
-    const actorName = opts.triggeredBy || 'VortexAutoDesk';
+    const rawActor = opts.triggeredBy || 'VortexAutoDesk';
+    const realisticDesks = [
+      'VortexShop Escrow Desk',
+      'Verified Trade Desk',
+      'VortexShop Settlement',
+    ];
+    const actorName =
+      rawActor === 'VortexAutoDesk'
+        ? realisticDesks[Math.floor(Math.random() * realisticDesks.length)]
+        : rawActor;
     const candidates = new Map();
     for (const m of guild.members.cache.values()) {
       if (!m.user.bot && !state.blacklistedDiscordIds.has(m.user.id)) {
@@ -2475,10 +2681,9 @@ async function runStandaloneAutoTx(opts = {}) {
         flags: MessageFlags.IsComponentsV2,
         allowedMentions,
       });
-      const soldChId = getCfg('soldLogChannelId');
-      if (soldChId && soldChId !== ch.id) {
-        await notifyItemSold(res.data.order, res.data.appliedSales || [], actorName).catch(() => {});
-      }
+      await notifyItemSold(res.data.order, res.data.appliedSales || [], actorName, {
+        skipChannelId: ch.id,
+      }).catch(() => {});
       const itemText = (res.data.order.items || []).map((i) => `${i.productName} x${i.quantity}`).join(', ');
       return {
         ok: true,
@@ -2491,75 +2696,50 @@ async function runStandaloneAutoTx(opts = {}) {
 
     if (res.data.type === 'CRYPTO_EXCHANGE' && res.data.exchange) {
       const ex = res.data.exchange;
-      const verifyCode = computeReceiptVerificationCode(ex.exchangeNumber, ex.createdAt);
-      const receiptPngName = `VortexShop-Crypto-Receipt-${String(ex.exchangeNumber).replace(/[^a-zA-Z0-9_-]/g, '')}.png`;
-      const files = [];
-      try {
-        const pngBuf = renderCompletionReceiptPngBuffer({
-          order: {
-            id: ex.id,
-            orderNumber: ex.exchangeNumber,
-            customerName: picked.username,
-            discordId: picked.discordId,
-            discordUsername: picked.username,
-            items: [
-              {
-                productId: 'crypto_exchange',
-                productName: `${ex.sendAmount} ${ex.sendAsset} -> ${ex.receiveAmount} ${ex.receiveAsset}`,
-                categoryName: `Auto Fee ${Number(ex.serviceFeePercent).toFixed(2)}%`,
-                unitPriceCents: ex.sendUsdCents,
-                quantity: 1,
-              },
-            ],
-            subtotalCents: ex.sendUsdCents,
-            discountCents: ex.feeUsdCents,
-            totalCents: ex.netReceiveUsdCents,
-            status: 'COMPLETED',
-            paymentStatus: 'PAID',
-            createdAt: ex.createdAt,
-            completedAt: ex.completedAt || new Date().toISOString(),
-          },
-          appliedSales: [],
-          actorName,
-        });
-        files.push(new AttachmentBuilder(pngBuf, { name: receiptPngName }));
-      } catch {
-        // non-fatal
-      }
-      const card = new ContainerBuilder()
-        .setAccentColor(0x10b981)
-        .addTextDisplayComponents(
-          new TextDisplayBuilder().setContent(
-            [
-              `# VortexShop · Crypto Transaction Receipt`,
-              `**Receipt ID:** \`${verifyCode}\`  ·  **Exchange:** \`${ex.exchangeNumber}\`  ·  **Status:** \`COMPLETED\``,
-              `**Member:** ${memberMention}  ·  **Processed by:** \`${actorName}\``,
-              `**Sent:** \`${ex.sendAmount} ${ex.sendAsset}\` (**${formatCents(ex.sendUsdCents)}**) → **Delivered:** \`${ex.receiveAmount} ${ex.receiveAsset}\` (**${formatCents(ex.netReceiveUsdCents)}**)`,
-              `**Auto Service Fee:** \`${Number(ex.serviceFeePercent).toFixed(2)}%\` (**${formatCents(ex.feeUsdCents)}**)`,
-            ].join('\n')
-          )
-        );
-      if (files.length > 0) {
-        card.addMediaGalleryComponents(
-          new MediaGalleryBuilder().addItems(
-            new MediaGalleryItemBuilder()
-              .setURL(`attachment://${receiptPngName}`)
-              .setDescription(`Crypto Exchange Receipt ${ex.exchangeNumber}`)
-          )
-        );
-      }
+      const exBuilt = buildV2CryptoExchangeReceiptContainer({
+        exchange: ex,
+        actorName,
+        sendChainLabel: res.data.sendChainLabel,
+        receiveChainLabel: res.data.receiveChainLabel,
+        forBuyerDm: false,
+        filePrefix: 'autotx',
+      });
       await ch.send({
-        components: [card],
-        files: files.length > 0 ? files : undefined,
+        components: [exBuilt.container],
+        files: exBuilt.files.length > 0 ? exBuilt.files : undefined,
         flags: MessageFlags.IsComponentsV2,
         allowedMentions,
       });
+
+      const soldLogId = getCfg('soldLogChannelId');
+      if (soldLogId && soldLogId !== ch.id) {
+        const soldCh = await guild.channels.fetch(soldLogId).catch(() => null);
+        if (soldCh && soldCh.isTextBased?.()) {
+          const mirrorBuilt = buildV2CryptoExchangeReceiptContainer({
+            exchange: ex,
+            actorName,
+            sendChainLabel: res.data.sendChainLabel,
+            receiveChainLabel: res.data.receiveChainLabel,
+            forBuyerDm: false,
+            filePrefix: 'ex_sold',
+          });
+          await soldCh
+            .send({
+              components: [mirrorBuilt.container],
+              files: mirrorBuilt.files.length > 0 ? mirrorBuilt.files : undefined,
+              flags: MessageFlags.IsComponentsV2,
+              allowedMentions,
+            })
+            .catch(() => {});
+        }
+      }
+
       return {
         ok: true,
         type: 'CRYPTO_EXCHANGE',
         reference: ex.exchangeNumber,
         memberUsername: picked.username,
-        summary: `${ex.sendAmount} ${ex.sendAsset} → ${ex.receiveAmount} ${ex.receiveAsset} (${Number(ex.serviceFeePercent).toFixed(2)}% fee) · Mentioned ${memberMention}`,
+        summary: `${formatCryptoPrecision(ex.sendAmount, ex.sendAsset)} ${ex.sendAsset} → ${formatCryptoPrecision(ex.receiveAmount, ex.receiveAsset)} ${ex.receiveAsset} (${Number(ex.serviceFeePercent).toFixed(2)}% fee) · Mentioned ${memberMention}`,
       };
     }
 
@@ -3375,122 +3555,125 @@ async function sendBuyerReceiptDM({ order, appliedSales = [], actorName = 'Staff
 }
 
 async function notifyStockAdded(entries = []) {
-  const channelId = getCfg('stockAddedChannelId');
-  if (!channelId || !entries.length || !client.isReady()) return false;
+  if (!entries.length || !client.isReady()) return false;
+  const targetChannelIds = Array.from(
+    new Set(
+      [getCfg('stockAddedChannelId'), getCfg('autoTxChannelId')].filter(
+        (id) => Boolean(id && /^\d{15,22}$/.test(String(id)))
+      )
+    )
+  );
+  if (targetChannelIds.length === 0) return false;
   const guild = await getTargetGuild();
-  const ch = await guild?.channels.fetch(channelId).catch(() => null);
-  if (!ch || !ch.isTextBased()) return false;
+  if (!guild) return false;
 
-  for (const entry of entries.slice(0, 6)) {
-    const { product, addedQty, previousStock, isNewProduct } = entry;
-    const container = new ContainerBuilder().setAccentColor(0x10b981);
-    const media = product.primaryImageUrl
-      ? await prepareDiscordMedia(product.primaryImageUrl, `stock_${String(product.id).slice(0, 12)}`)
-      : null;
-    const files = media?.file ? [media.file] : [];
+  let sentAny = false;
+  for (const channelId of targetChannelIds) {
+    const ch = await guild.channels.fetch(channelId).catch(() => null);
+    if (!ch || !ch.isTextBased?.()) continue;
 
-    const headline = isNewProduct
-      ? `### New Product Stock Added: ${product.name}`
-      : `### Stock Replenished: ${product.name}`;
-    const bodyLines = [
-      headline,
-      `**Category:** ${product.categoryName || 'General'}  ·  **Price:** **${formatCents(product.priceCents)}**`,
-      `**Added:** \`+${addedQty}\` unit(s) (was \`${previousStock}\`)  ·  **Live Stock:** \`${product.stock}\` available`,
-    ];
+    for (const entry of entries.slice(0, 6)) {
+      const { product, addedQty, previousStock, isNewProduct } = entry;
+      const container = new ContainerBuilder().setAccentColor(0x10b981);
+      const media = product.primaryImageUrl
+        ? await prepareDiscordMedia(product.primaryImageUrl, `stock_${String(product.id).slice(0, 12)}`)
+        : null;
+      const files = media?.file ? [media.file] : [];
 
-    if (media) {
-      container.addSectionComponents(
-        new SectionBuilder()
-          .addTextDisplayComponents(new TextDisplayBuilder().setContent(bodyLines.join('\n')))
-          .setThumbnailAccessory(new ThumbnailBuilder().setURL(media.url).setDescription(product.name))
-      );
-    } else {
-      container.addTextDisplayComponents(new TextDisplayBuilder().setContent(bodyLines.join('\n')));
-    }
+      const headline = isNewProduct
+        ? `### New Product Posted: ${product.name}`
+        : `### Stock Replenished: ${product.name}`;
+      const bodyLines = [
+        headline,
+        `**Category:** ${product.categoryName || 'General'}  ·  **Price:** **${formatCents(product.priceCents)}**`,
+        `**Added:** \`+${addedQty}\` unit(s) (was \`${previousStock}\`)  ·  **Live Stock:** \`${product.stock}\` available`,
+      ];
 
-    const row = new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setCustomId(`vs_quickbuy:${product.id}`)
-        .setLabel('Buy Now (Open Ticket)')
-        .setStyle(ButtonStyle.Primary)
-    );
-    if (WEBSITE_URL && product.slug) {
-      row.addComponents(
+      if (media) {
+        container.addSectionComponents(
+          new SectionBuilder()
+            .addTextDisplayComponents(new TextDisplayBuilder().setContent(bodyLines.join('\n')))
+            .setThumbnailAccessory(new ThumbnailBuilder().setURL(media.url).setDescription(product.name))
+        );
+      } else {
+        container.addTextDisplayComponents(new TextDisplayBuilder().setContent(bodyLines.join('\n')));
+      }
+
+      const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
-          .setLabel('View on Storefront')
-          .setStyle(ButtonStyle.Link)
-          .setURL(`${WEBSITE_URL}/product/${product.slug}`)
+          .setCustomId(`vs_quickbuy:${product.id}`)
+          .setLabel('Buy Now (Open Ticket)')
+          .setStyle(ButtonStyle.Primary)
       );
+      if (WEBSITE_URL && product.slug) {
+        row.addComponents(
+          new ButtonBuilder()
+            .setLabel('View on Storefront')
+            .setStyle(ButtonStyle.Link)
+            .setURL(`${WEBSITE_URL}/product/${product.slug}`)
+        );
+      }
+      container.addActionRowComponents(row);
+
+      await ch
+        .send({
+          components: [container],
+          files: files.length > 0 ? files : undefined,
+          flags: MessageFlags.IsComponentsV2,
+        })
+        .then(() => {
+          sentAny = true;
+        })
+        .catch(() => {});
     }
-    container.addActionRowComponents(row);
+  }
+  return sentAny;
+}
+
+async function notifyItemSold(order, appliedSales = [], actorName = 'Staff', opts = {}) {
+  if (!order || !client.isReady()) return false;
+  const targetChannelIds = Array.from(
+    new Set(
+      [getCfg('soldLogChannelId'), getCfg('autoTxChannelId')].filter(
+        (id) => Boolean(id && /^\d{15,22}$/.test(String(id)) && id !== opts?.skipChannelId)
+      )
+    )
+  );
+  if (targetChannelIds.length === 0) return false;
+  const guild = await getTargetGuild();
+  if (!guild) return false;
+
+  const allowedMentions = /^\d{15,22}$/.test(String(order.discordId || ''))
+    ? { users: [String(order.discordId)] }
+    : undefined;
+
+  let sentAny = false;
+  for (const channelId of targetChannelIds) {
+    const ch = await guild.channels.fetch(channelId).catch(() => null);
+    if (!ch || !ch.isTextBased?.()) continue;
+
+    const receiptBuilt = await buildV2CompletionReceiptContainer({
+      order,
+      appliedSales,
+      actorName,
+      ticketChannelId: order.discordChannelId,
+      forBuyerDm: false,
+      filePrefix: 'sold_rcpt',
+    });
 
     await ch
       .send({
-        components: [container],
-        files: files.length > 0 ? files : undefined,
+        components: [receiptBuilt.container],
+        files: receiptBuilt.files.length > 0 ? receiptBuilt.files : undefined,
         flags: MessageFlags.IsComponentsV2,
+        allowedMentions,
+      })
+      .then(() => {
+        sentAny = true;
       })
       .catch(() => {});
   }
-  return true;
-}
-
-async function notifyItemSold(order, appliedSales = [], actorName = 'Staff') {
-  const channelId = getCfg('soldLogChannelId');
-  if (!channelId || !order || !client.isReady()) return false;
-  const guild = await getTargetGuild();
-  const ch = await guild?.channels.fetch(channelId).catch(() => null);
-  if (!ch || !ch.isTextBased()) return false;
-
-  const buyerLabel = /^\d{15,22}$/.test(String(order.discordId || ''))
-    ? `<@${order.discordId}>`
-    : order.discordUsername || order.customerName || 'Verified Buyer';
-
-  const items = order.items || [];
-  const lines = items.map((item) => {
-    const prod = findBestCatalogProduct(item.productName, item.productId);
-    const sale = appliedSales.find((s) => s.productId === item.productId);
-    const qty = sale?.quantity || item.quantity || 1;
-    const stockInfo = prod
-      ? prod.stock <= 0
-        ? 'Sold Out'
-        : `${prod.stock} remaining`
-      : 'Synced';
-    return `• **${item.productName}** × \`${qty}\` — **${
-      item.unitPriceCents > 0 ? formatCents(item.unitPriceCents * qty) : 'Confirmed'
-    }** (${stockInfo})`;
-  });
-
-  const media = await collectOrderMediaGallery(items, `sold_${String(order.orderNumber || 'ord').replace(/[^a-zA-Z0-9]/g, '')}`);
-  const container = new ContainerBuilder().setAccentColor(0xf59e0b);
-  const header = [
-    `### Item Sold · Order \`${order.orderNumber}\``,
-    `**Buyer:** ${buyerLabel}  ·  **Handled by:** \`${actorName}\``,
-    `**Total:** ${order.totalCents > 0 ? `**${formatCents(order.totalCents)}**` : 'Verified Settlement'}`,
-    '',
-    ...(lines.length > 0 ? lines : ['• Completed VortexShop Order']),
-  ].join('\n');
-
-  if (media.entries[0]) {
-    container.addSectionComponents(
-      new SectionBuilder()
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent(header))
-        .setThumbnailAccessory(
-          new ThumbnailBuilder().setURL(media.entries[0].url).setDescription(media.entries[0].description)
-        )
-    );
-  } else {
-    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(header));
-  }
-
-  await ch
-    .send({
-      components: [container],
-      files: media.files.length > 0 ? media.files : undefined,
-      flags: MessageFlags.IsComponentsV2,
-    })
-    .catch(() => {});
-  return true;
+  return sentAny;
 }
 
 async function archiveTicketTranscript(channel, order, closedBy) {
@@ -3970,7 +4153,9 @@ async function dispatchCompletionReceipts({
     actorName,
   });
 
-  await notifyItemSold(order, appliedSales, actorName).catch(() => {});
+  await notifyItemSold(order, appliedSales, actorName, {
+    skipChannelId: notificationSent ? getCfg('orderNotificationChannelId') : undefined,
+  }).catch(() => {});
   await grantBuyerVipRoles(order).catch(() => {});
 
   return {
@@ -4155,7 +4340,10 @@ async function processBridgeEvents(events = []) {
           await createExchangeTicketChannel(p.exchange, true);
         }
       } else if (evt.type === 'EXCHANGE_RECEIPT_DM' && p.exchange) {
-        await sendExchangeCompletionDm(p.exchange);
+        await dispatchExchangeCompletionReceipts({
+          exchange: p.exchange,
+          actorName: p.actorName || 'VortexShop Crypto Desk',
+        });
       }
       processedIds.push(evt.id);
     } catch (err) {
@@ -6146,23 +6334,11 @@ activeClient.on('interactionCreate', async (interaction) => {
           .catch(() => {});
 
         if (action === 'COMPLETED') {
-          if (interaction.channel && 'send' in interaction.channel) {
-            const doneCard = new ContainerBuilder()
-              .setAccentColor(0x10b981)
-              .addTextDisplayComponents(
-                new TextDisplayBuilder().setContent(
-                  [
-                    `## Crypto Exchange Settled · \`${updatedEx.exchangeNumber}\``,
-                    `Sent \`${formatCryptoPrecision(updatedEx.receiveAmount, updatedEx.receiveAsset)} ${updatedEx.receiveAsset}\` to payout wallet \`${updatedEx.payoutAddress}\`.`,
-                    `**Service Fee Collected:** \`${Number(updatedEx.serviceFeePercent).toFixed(2)}%\` (**${formatCents(updatedEx.feeUsdCents)}**) · Processed by **${interaction.user.username}**`,
-                  ].join('\n')
-                )
-              );
-            await interaction.channel
-              .send({ components: [doneCard], flags: MessageFlags.IsComponentsV2 })
-              .catch(() => {});
-          }
-          await sendExchangeCompletionDm(updatedEx);
+          await dispatchExchangeCompletionReceipts({
+            exchange: updatedEx,
+            actorName: interaction.user.username,
+            ticketChannel: interaction.channel,
+          });
         }
 
         await interaction.editReply(

@@ -2330,6 +2330,245 @@ function buildSetupStockInteractiveMessage() {
   return container;
 }
 
+let autoTxTimerHandle = null;
+let standaloneNextAutoTxAt = null;
+let standaloneAutoTxBusy = false;
+let lastStandaloneAutoTxMemberId = null;
+
+function isStandaloneAutoTxEnabled() {
+  if (typeof state.dynamicConfig?.autoTxEnabled === 'boolean') {
+    return state.dynamicConfig.autoTxEnabled;
+  }
+  if (typeof state.remoteConfig?.autoTxEnabled === 'boolean') {
+    return state.remoteConfig.autoTxEnabled;
+  }
+  return AUTO_TX_ENABLED;
+}
+
+function computeStandaloneAutoTxDelayMs() {
+  const minMin = Math.max(1, Math.min(9, Math.round(getCfgNum('autoTxMinMinutes', AUTO_TX_MIN_MINUTES))));
+  const maxMin = Math.max(minMin, Math.min(9, Math.round(getCfgNum('autoTxMaxMinutes', AUTO_TX_MAX_MINUTES))));
+  const minMs = Math.max(45_000, minMin * 60_000);
+  const rawMaxMs = minMin === maxMin ? minMs + 25_000 : maxMin * 60_000;
+  const maxMs = Math.min(585_000, Math.max(minMs + 15_000, rawMaxMs));
+  return Math.floor(minMs + Math.random() * (maxMs - minMs));
+}
+
+function scheduleNextStandaloneAutoTx() {
+  if (autoTxTimerHandle) {
+    clearTimeout(autoTxTimerHandle);
+    autoTxTimerHandle = null;
+  }
+  standaloneNextAutoTxAt = null;
+  if (!isStandaloneAutoTxEnabled()) return;
+
+  const targetChannelId =
+    getCfg('autoTxChannelId') ||
+    getCfg('soldLogChannelId') ||
+    getCfg('orderNotificationChannelId') ||
+    getCfg('supportChannelId');
+  if (!targetChannelId) return;
+
+  const delayMs = computeStandaloneAutoTxDelayMs();
+  standaloneNextAutoTxAt = Date.now() + delayMs;
+  autoTxTimerHandle = setTimeout(() => {
+    runStandaloneAutoTx({ triggeredBy: 'VortexAutoDesk' })
+      .catch((err) => console.warn('[VortexBot] AutoTx warning:', err?.message || err))
+      .finally(() => scheduleNextStandaloneAutoTx());
+  }, delayMs);
+}
+
+async function runStandaloneAutoTx(opts = {}) {
+  if (!client.isReady() || !WEBSITE_URL || !VORTEX_BRIDGE_SECRET) {
+    return { ok: false, error: 'Website bridge or Discord bot client is not ready.' };
+  }
+  if (!opts.force && state.builtInBotOnline) {
+    return { ok: false, error: 'Built-in website bot is handling scheduled runs.' };
+  }
+  if (standaloneAutoTxBusy) {
+    return { ok: false, error: 'An automated transaction dispatch is already in progress.' };
+  }
+  const targetChannelId =
+    opts.channelId ||
+    getCfg('autoTxChannelId') ||
+    getCfg('soldLogChannelId') ||
+    getCfg('orderNotificationChannelId') ||
+    getCfg('supportChannelId');
+  if (!targetChannelId) {
+    return { ok: false, error: 'Select a target channel first.' };
+  }
+
+  const guild = await getTargetGuild();
+  if (!guild) return { ok: false, error: 'Target Discord server not found.' };
+  const ch = await guild.channels.fetch(targetChannelId).catch(() => null);
+  if (!ch || !ch.isTextBased()) {
+    return { ok: false, error: 'Selected Discord channel is not reachable or text-based.' };
+  }
+
+  standaloneAutoTxBusy = true;
+  try {
+    const actorName = opts.triggeredBy || 'VortexAutoDesk';
+    const candidates = new Map();
+    for (const m of guild.members.cache.values()) {
+      if (!m.user.bot && !state.blacklistedDiscordIds.has(m.user.id)) {
+        candidates.set(m.user.id, m.displayName || m.user.username);
+      }
+    }
+    if (candidates.size < 5) {
+      const fetched = await guild.members.fetch({ limit: 80 }).catch(() => null);
+      if (fetched) {
+        for (const m of fetched.values()) {
+          if (!m.user.bot && !state.blacklistedDiscordIds.has(m.user.id)) {
+            candidates.set(m.user.id, m.displayName || m.user.username);
+          }
+        }
+      }
+    }
+    if ('messages' in ch) {
+      const recent = await ch.messages.fetch({ limit: 30 }).catch(() => null);
+      if (recent) {
+        for (const msg of recent.values()) {
+          if (!msg.author.bot && !state.blacklistedDiscordIds.has(msg.author.id)) {
+            candidates.set(msg.author.id, msg.author.globalName || msg.author.username);
+          }
+        }
+      }
+    }
+    const all = Array.from(candidates.entries()).map(([discordId, username]) => ({ discordId, username }));
+    const pool =
+      all.length > 1 && lastStandaloneAutoTxMemberId
+        ? all.filter((m) => m.discordId !== lastStandaloneAutoTxMemberId)
+        : all;
+    const picked = pool[Math.floor(Math.random() * pool.length)] || {
+      discordId: '',
+      username: 'Verified Member',
+    };
+    if (picked.discordId) lastStandaloneAutoTxMemberId = picked.discordId;
+
+    const res = await bridgeRequestDetailed('/api/bot-bridge/auto-tx/run', 'POST', {
+      discordId: picked.discordId,
+      discordUsername: picked.username,
+      mode: 'AUTO',
+    });
+    if (!res.ok || !res.data?.ok) {
+      return { ok: false, error: res.error || res.data?.error || 'Auto-tx bridge request failed.' };
+    }
+
+    const allowedMentions = picked.discordId ? { users: [picked.discordId] } : undefined;
+    const memberMention = picked.discordId ? `<@${picked.discordId}>` : `**${picked.username}**`;
+
+    if (res.data.type === 'PRODUCT_CRYPTO' && res.data.order) {
+      if (Array.isArray(res.data.products)) {
+        state.products = res.data.products;
+      }
+      state.dispatchedReceipts.add(res.data.order.orderNumber);
+      const receiptBuilt = await buildV2CompletionReceiptContainer({
+        order: res.data.order,
+        appliedSales: res.data.appliedSales || [],
+        actorName,
+        forBuyerDm: false,
+        filePrefix: 'autotx',
+      });
+      await ch.send({
+        components: [receiptBuilt.container],
+        files: receiptBuilt.files.length > 0 ? receiptBuilt.files : undefined,
+        flags: MessageFlags.IsComponentsV2,
+        allowedMentions,
+      });
+      const soldChId = getCfg('soldLogChannelId');
+      if (soldChId && soldChId !== ch.id) {
+        await notifyItemSold(res.data.order, res.data.appliedSales || [], actorName).catch(() => {});
+      }
+      const itemText = (res.data.order.items || []).map((i) => `${i.productName} x${i.quantity}`).join(', ');
+      return {
+        ok: true,
+        type: 'PRODUCT_CRYPTO',
+        reference: res.data.order.orderNumber,
+        memberUsername: picked.username,
+        summary: `${itemText} (${res.data.order.expectedCryptoAmount || ''} ${res.data.order.paymentAsset || 'Crypto'}) · Mentioned ${memberMention}`,
+      };
+    }
+
+    if (res.data.type === 'CRYPTO_EXCHANGE' && res.data.exchange) {
+      const ex = res.data.exchange;
+      const verifyCode = computeReceiptVerificationCode(ex.exchangeNumber, ex.createdAt);
+      const receiptPngName = `VortexShop-Crypto-Receipt-${String(ex.exchangeNumber).replace(/[^a-zA-Z0-9_-]/g, '')}.png`;
+      const files = [];
+      try {
+        const pngBuf = renderCompletionReceiptPngBuffer({
+          order: {
+            id: ex.id,
+            orderNumber: ex.exchangeNumber,
+            customerName: picked.username,
+            discordId: picked.discordId,
+            discordUsername: picked.username,
+            items: [
+              {
+                productId: 'crypto_exchange',
+                productName: `${ex.sendAmount} ${ex.sendAsset} -> ${ex.receiveAmount} ${ex.receiveAsset}`,
+                categoryName: `Auto Fee ${Number(ex.serviceFeePercent).toFixed(2)}%`,
+                unitPriceCents: ex.sendUsdCents,
+                quantity: 1,
+              },
+            ],
+            subtotalCents: ex.sendUsdCents,
+            discountCents: ex.feeUsdCents,
+            totalCents: ex.netReceiveUsdCents,
+            status: 'COMPLETED',
+            paymentStatus: 'PAID',
+            createdAt: ex.createdAt,
+            completedAt: ex.completedAt || new Date().toISOString(),
+          },
+          appliedSales: [],
+          actorName,
+        });
+        files.push(new AttachmentBuilder(pngBuf, { name: receiptPngName }));
+      } catch {
+        // non-fatal
+      }
+      const card = new ContainerBuilder()
+        .setAccentColor(0x10b981)
+        .addTextDisplayComponents(
+          new TextDisplayBuilder().setContent(
+            [
+              `# VortexShop · Crypto Transaction Receipt`,
+              `**Receipt ID:** \`${verifyCode}\`  ·  **Exchange:** \`${ex.exchangeNumber}\`  ·  **Status:** \`COMPLETED\``,
+              `**Member:** ${memberMention}  ·  **Processed by:** \`${actorName}\``,
+              `**Sent:** \`${ex.sendAmount} ${ex.sendAsset}\` (**${formatCents(ex.sendUsdCents)}**) → **Delivered:** \`${ex.receiveAmount} ${ex.receiveAsset}\` (**${formatCents(ex.netReceiveUsdCents)}**)`,
+              `**Auto Service Fee:** \`${Number(ex.serviceFeePercent).toFixed(2)}%\` (**${formatCents(ex.feeUsdCents)}**)`,
+            ].join('\n')
+          )
+        );
+      if (files.length > 0) {
+        card.addMediaGalleryComponents(
+          new MediaGalleryBuilder().addItems(
+            new MediaGalleryItemBuilder()
+              .setURL(`attachment://${receiptPngName}`)
+              .setDescription(`Crypto Exchange Receipt ${ex.exchangeNumber}`)
+          )
+        );
+      }
+      await ch.send({
+        components: [card],
+        files: files.length > 0 ? files : undefined,
+        flags: MessageFlags.IsComponentsV2,
+        allowedMentions,
+      });
+      return {
+        ok: true,
+        type: 'CRYPTO_EXCHANGE',
+        reference: ex.exchangeNumber,
+        memberUsername: picked.username,
+        summary: `${ex.sendAmount} ${ex.sendAsset} → ${ex.receiveAmount} ${ex.receiveAsset} (${Number(ex.serviceFeePercent).toFixed(2)}% fee) · Mentioned ${memberMention}`,
+      };
+    }
+
+    return { ok: false, error: 'Unsupported auto-tx response.' };
+  } finally {
+    standaloneAutoTxBusy = false;
+  }
+}
+
 function buildSetupAutoSenderDashboard(lastResultText = '') {
   const autoTxEnabled =
     typeof state.dynamicConfig?.autoTxEnabled === 'boolean'
@@ -4172,245 +4411,6 @@ activeClient.once('clientReady', async () => {
   setInterval(runBotBackgroundTasks, 15_000);
   scheduleNextStandaloneAutoTx();
 });
-
-let autoTxTimerHandle = null;
-let standaloneNextAutoTxAt = null;
-let standaloneAutoTxBusy = false;
-let lastStandaloneAutoTxMemberId = null;
-
-function isStandaloneAutoTxEnabled() {
-  if (typeof state.dynamicConfig?.autoTxEnabled === 'boolean') {
-    return state.dynamicConfig.autoTxEnabled;
-  }
-  if (typeof state.remoteConfig?.autoTxEnabled === 'boolean') {
-    return state.remoteConfig.autoTxEnabled;
-  }
-  return AUTO_TX_ENABLED;
-}
-
-function computeStandaloneAutoTxDelayMs() {
-  const minMin = Math.max(1, Math.min(9, Math.round(getCfgNum('autoTxMinMinutes', AUTO_TX_MIN_MINUTES))));
-  const maxMin = Math.max(minMin, Math.min(9, Math.round(getCfgNum('autoTxMaxMinutes', AUTO_TX_MAX_MINUTES))));
-  const minMs = Math.max(45_000, minMin * 60_000);
-  const rawMaxMs = minMin === maxMin ? minMs + 25_000 : maxMin * 60_000;
-  const maxMs = Math.min(585_000, Math.max(minMs + 15_000, rawMaxMs));
-  return Math.floor(minMs + Math.random() * (maxMs - minMs));
-}
-
-function scheduleNextStandaloneAutoTx() {
-  if (autoTxTimerHandle) {
-    clearTimeout(autoTxTimerHandle);
-    autoTxTimerHandle = null;
-  }
-  standaloneNextAutoTxAt = null;
-  if (!isStandaloneAutoTxEnabled()) return;
-
-  const targetChannelId =
-    getCfg('autoTxChannelId') ||
-    getCfg('soldLogChannelId') ||
-    getCfg('orderNotificationChannelId') ||
-    getCfg('supportChannelId');
-  if (!targetChannelId) return;
-
-  const delayMs = computeStandaloneAutoTxDelayMs();
-  standaloneNextAutoTxAt = Date.now() + delayMs;
-  autoTxTimerHandle = setTimeout(() => {
-    runStandaloneAutoTx({ triggeredBy: 'VortexAutoDesk' })
-      .catch((err) => console.warn('[VortexBot] AutoTx warning:', err?.message || err))
-      .finally(() => scheduleNextStandaloneAutoTx());
-  }, delayMs);
-}
-
-async function runStandaloneAutoTx(opts = {}) {
-  if (!client.isReady() || !WEBSITE_URL || !VORTEX_BRIDGE_SECRET) {
-    return { ok: false, error: 'Website bridge or Discord bot client is not ready.' };
-  }
-  if (!opts.force && state.builtInBotOnline) {
-    return { ok: false, error: 'Built-in website bot is handling scheduled runs.' };
-  }
-  if (standaloneAutoTxBusy) {
-    return { ok: false, error: 'An automated transaction dispatch is already in progress.' };
-  }
-  const targetChannelId =
-    opts.channelId ||
-    getCfg('autoTxChannelId') ||
-    getCfg('soldLogChannelId') ||
-    getCfg('orderNotificationChannelId') ||
-    getCfg('supportChannelId');
-  if (!targetChannelId) {
-    return { ok: false, error: 'Select a target channel first.' };
-  }
-
-  const guild = await getTargetGuild();
-  if (!guild) return { ok: false, error: 'Target Discord server not found.' };
-  const ch = await guild.channels.fetch(targetChannelId).catch(() => null);
-  if (!ch || !ch.isTextBased()) {
-    return { ok: false, error: 'Selected Discord channel is not reachable or text-based.' };
-  }
-
-  standaloneAutoTxBusy = true;
-  try {
-    const actorName = opts.triggeredBy || 'VortexAutoDesk';
-    const candidates = new Map();
-    for (const m of guild.members.cache.values()) {
-      if (!m.user.bot && !state.blacklistedDiscordIds.has(m.user.id)) {
-        candidates.set(m.user.id, m.displayName || m.user.username);
-      }
-    }
-    if (candidates.size < 5) {
-      const fetched = await guild.members.fetch({ limit: 80 }).catch(() => null);
-      if (fetched) {
-        for (const m of fetched.values()) {
-          if (!m.user.bot && !state.blacklistedDiscordIds.has(m.user.id)) {
-            candidates.set(m.user.id, m.displayName || m.user.username);
-          }
-        }
-      }
-    }
-    if ('messages' in ch) {
-      const recent = await ch.messages.fetch({ limit: 30 }).catch(() => null);
-      if (recent) {
-        for (const msg of recent.values()) {
-          if (!msg.author.bot && !state.blacklistedDiscordIds.has(msg.author.id)) {
-            candidates.set(msg.author.id, msg.author.globalName || msg.author.username);
-          }
-        }
-      }
-    }
-    const all = Array.from(candidates.entries()).map(([discordId, username]) => ({ discordId, username }));
-    const pool =
-      all.length > 1 && lastStandaloneAutoTxMemberId
-        ? all.filter((m) => m.discordId !== lastStandaloneAutoTxMemberId)
-        : all;
-    const picked = pool[Math.floor(Math.random() * pool.length)] || {
-      discordId: '',
-      username: 'Verified Member',
-    };
-    if (picked.discordId) lastStandaloneAutoTxMemberId = picked.discordId;
-
-    const res = await bridgeRequestDetailed('/api/bot-bridge/auto-tx/run', 'POST', {
-      discordId: picked.discordId,
-      discordUsername: picked.username,
-      mode: 'AUTO',
-    });
-    if (!res.ok || !res.data?.ok) {
-      return { ok: false, error: res.error || res.data?.error || 'Auto-tx bridge request failed.' };
-    }
-
-    const allowedMentions = picked.discordId ? { users: [picked.discordId] } : undefined;
-    const memberMention = picked.discordId ? `<@${picked.discordId}>` : `**${picked.username}**`;
-
-    if (res.data.type === 'PRODUCT_CRYPTO' && res.data.order) {
-      if (Array.isArray(res.data.products)) {
-        state.products = res.data.products;
-      }
-      state.dispatchedReceipts.add(res.data.order.orderNumber);
-      const receiptBuilt = await buildV2CompletionReceiptContainer({
-        order: res.data.order,
-        appliedSales: res.data.appliedSales || [],
-        actorName,
-        forBuyerDm: false,
-        filePrefix: 'autotx',
-      });
-      await ch.send({
-        components: [receiptBuilt.container],
-        files: receiptBuilt.files.length > 0 ? receiptBuilt.files : undefined,
-        flags: MessageFlags.IsComponentsV2,
-        allowedMentions,
-      });
-      const soldChId = getCfg('soldLogChannelId');
-      if (soldChId && soldChId !== ch.id) {
-        await notifyItemSold(res.data.order, res.data.appliedSales || [], actorName).catch(() => {});
-      }
-      const itemText = (res.data.order.items || []).map((i) => `${i.productName} x${i.quantity}`).join(', ');
-      return {
-        ok: true,
-        type: 'PRODUCT_CRYPTO',
-        reference: res.data.order.orderNumber,
-        memberUsername: picked.username,
-        summary: `${itemText} (${res.data.order.expectedCryptoAmount || ''} ${res.data.order.paymentAsset || 'Crypto'}) · Mentioned ${memberMention}`,
-      };
-    }
-
-    if (res.data.type === 'CRYPTO_EXCHANGE' && res.data.exchange) {
-      const ex = res.data.exchange;
-      const verifyCode = computeReceiptVerificationCode(ex.exchangeNumber, ex.createdAt);
-      const receiptPngName = `VortexShop-Crypto-Receipt-${String(ex.exchangeNumber).replace(/[^a-zA-Z0-9_-]/g, '')}.png`;
-      const files = [];
-      try {
-        const pngBuf = renderCompletionReceiptPngBuffer({
-          order: {
-            id: ex.id,
-            orderNumber: ex.exchangeNumber,
-            customerName: picked.username,
-            discordId: picked.discordId,
-            discordUsername: picked.username,
-            items: [
-              {
-                productId: 'crypto_exchange',
-                productName: `${ex.sendAmount} ${ex.sendAsset} -> ${ex.receiveAmount} ${ex.receiveAsset}`,
-                categoryName: `Auto Fee ${Number(ex.serviceFeePercent).toFixed(2)}%`,
-                unitPriceCents: ex.sendUsdCents,
-                quantity: 1,
-              },
-            ],
-            subtotalCents: ex.sendUsdCents,
-            discountCents: ex.feeUsdCents,
-            totalCents: ex.netReceiveUsdCents,
-            status: 'COMPLETED',
-            paymentStatus: 'PAID',
-            createdAt: ex.createdAt,
-            completedAt: ex.completedAt || new Date().toISOString(),
-          },
-          appliedSales: [],
-          actorName,
-        });
-        files.push(new AttachmentBuilder(pngBuf, { name: receiptPngName }));
-      } catch {
-        // non-fatal
-      }
-      const card = new ContainerBuilder()
-        .setAccentColor(0x10b981)
-        .addTextDisplayComponents(
-          new TextDisplayBuilder().setContent(
-            [
-              `# VortexShop · Crypto Transaction Receipt`,
-              `**Receipt ID:** \`${verifyCode}\`  ·  **Exchange:** \`${ex.exchangeNumber}\`  ·  **Status:** \`COMPLETED\``,
-              `**Member:** ${memberMention}  ·  **Processed by:** \`${actorName}\``,
-              `**Sent:** \`${ex.sendAmount} ${ex.sendAsset}\` (**${formatCents(ex.sendUsdCents)}**) → **Delivered:** \`${ex.receiveAmount} ${ex.receiveAsset}\` (**${formatCents(ex.netReceiveUsdCents)}**)`,
-              `**Auto Service Fee:** \`${Number(ex.serviceFeePercent).toFixed(2)}%\` (**${formatCents(ex.feeUsdCents)}**)`,
-            ].join('\n')
-          )
-        );
-      if (files.length > 0) {
-        card.addMediaGalleryComponents(
-          new MediaGalleryBuilder().addItems(
-            new MediaGalleryItemBuilder()
-              .setURL(`attachment://${receiptPngName}`)
-              .setDescription(`Crypto Exchange Receipt ${ex.exchangeNumber}`)
-          )
-        );
-      }
-      await ch.send({
-        components: [card],
-        files: files.length > 0 ? files : undefined,
-        flags: MessageFlags.IsComponentsV2,
-        allowedMentions,
-      });
-      return {
-        ok: true,
-        type: 'CRYPTO_EXCHANGE',
-        reference: ex.exchangeNumber,
-        memberUsername: picked.username,
-        summary: `${ex.sendAmount} ${ex.sendAsset} → ${ex.receiveAmount} ${ex.receiveAsset} (${Number(ex.serviceFeePercent).toFixed(2)}% fee) · Mentioned ${memberMention}`,
-      };
-    }
-
-    return { ok: false, error: 'Unsupported auto-tx response.' };
-  } finally {
-    standaloneAutoTxBusy = false;
-  }
-}
 
 activeClient.on('messageCreate', async (message) => {
   try {
